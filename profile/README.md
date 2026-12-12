@@ -107,7 +107,7 @@ These three standards apply to every public release announcement (GitHub Release
 
 ### For Official (`1.0+`) projects, we promise:
 1. **Active bug and security response for the latest release:** private vulnerability reporting via GitHub Security Advisories (`SECURITY.md`), fixes for confirmed vulnerabilities, public advisories, crate yanks where unsafe, and frank public after-action reports for serious released defects.
-2. **Verifiable releases:** every official artifact corresponds byte-for-byte to an immutable digest-bound tag (`vX.Y.Z+blake3-<64-hex>`, enforced organization-wide by our `git-bolt-digest-bound-tags` ruleset) that anyone can rebuild and verify.
+2. **Verifiable commits and releases:** every commit across all Servil Software Factory repositories carries verified 256-bit BLAKE3 integrity headers (`git-bolt`, mandatory for all users via org ruleset `git-bolt-pr-enforcement`), and every release artifact corresponds byte-for-byte to an immutable digest-bound tag (`vX.Y.Z+blake3-<64-hex>`, enforced organization-wide with zero bypasses by `git-bolt-digest-bound-tags`) that anyone can rebuild and verify.
 3. **Honest boundaries:** `QUALITY.md` states what our checks cover *and* what they do not, including supported platforms, whether any human security audit has occurred, and any known slowdowns in `CHANGELOG.md`.
 4. **Semver discipline:** no breaking API changes within a `1.x` major version; every user-visible change documented in `CHANGELOG.md`.
 5. **No silent abandonment:** if an Official project is ever retired or demoted, we will mark it plainly in its README, release notes, and package registry.
