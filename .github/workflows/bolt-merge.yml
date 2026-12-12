@@ -77,6 +77,7 @@ jobs:
           import sys
           import tempfile
           import urllib.error
+          import urllib.parse
           import urllib.request
           from pathlib import Path
 
@@ -199,6 +200,25 @@ jobs:
               except urllib.error.HTTPError as e:
                   body = sanitize_single_line(e.read().decode(errors="replace"), 300)
                   raise RuntimeError(f"GitHub API {method} {path} failed: HTTP {e.code}: {body}") from None
+
+
+          def fetch_live_base_sha(api_base: str, token: str, repo: str, base_ref: str) -> str:
+              """Resolve the live commit SHA of `refs/heads/<base_ref>`.
+
+              GitHub's `GET /pulls/{number}` response can return a stale cached `pr.base.sha`
+              after direct pushes to the base branch (servil-software-factory/.github#18).
+              """
+              encoded_ref = urllib.parse.quote(base_ref, safe="/")
+              ref_resp = gh_api(api_base, token, "GET", f"/repos/{repo}/git/ref/heads/{encoded_ref}")
+              obj = ref_resp.get("object") or {}
+              if obj.get("type") != "commit":
+                  raise RuntimeError(
+                      f"base branch `{base_ref}` does not point to a commit (type={obj.get('type')!r})"
+                  )
+              sha = str(obj.get("sha") or "").lower()
+              if not is_valid_sha(sha):
+                  raise RuntimeError(f"GitHub git/ref response for `{base_ref}` contained invalid SHA")
+              return sha
 
 
           def run_git(
@@ -494,7 +514,7 @@ jobs:
                   pr = gh_api(api_base, token, "GET", f"/repos/{repo}/pulls/{pr_number}")
                   validate_pr_mergeable(pr, pinned_sha)
                   base_ref = pr["base"]["ref"]
-                  base_sha = pr["base"]["sha"].lower()
+                  base_sha = fetch_live_base_sha(api_base, token, repo, base_ref)
                   head_sha = pr["head"]["sha"].lower()
                   server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
                   if not server_url.startswith("https://"):
@@ -504,8 +524,11 @@ jobs:
                   def recheck() -> None:
                       live = gh_api(api_base, token, "GET", f"/repos/{repo}/pulls/{pr_number}")
                       validate_pr_mergeable(live, head_sha)
-                      if live["base"]["ref"] != base_ref or live["base"]["sha"].lower() != base_sha:
-                          raise RuntimeError(f"pull request #{pr_number} base changed while preparing merge; re-run `/bolt-merge`")
+                      if live["base"]["ref"] != base_ref:
+                          raise RuntimeError(f"pull request #{pr_number} base branch changed while preparing merge; re-run `/bolt-merge`")
+                      live_base_sha = fetch_live_base_sha(api_base, token, repo, base_ref)
+                      if live_base_sha != base_sha:
+                          raise RuntimeError(f"base branch `{base_ref}` moved while preparing merge; re-run `/bolt-merge`")
 
                   with tempfile.TemporaryDirectory(prefix="bolt-merge-") as tmp:
                       res = execute_merge_against_remote(

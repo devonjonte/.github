@@ -10,6 +10,7 @@ import textwrap
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 
 def load_embedded_bolt_merge() -> types.ModuleType:
@@ -75,6 +76,88 @@ class BoltMergeUnitTests(unittest.TestCase):
             bm.validate_pr_mergeable({**pr, "draft": True}, None)
         with self.assertRaises(RuntimeError):
             bm.validate_pr_mergeable({**pr, "state": "closed"}, None)
+
+    def test_fetch_live_base_sha_and_stale_pr_base_sha(self):
+        # Regression test for servil-software-factory/.github#18:
+        # GitHub's GET /pulls/{n} can return a stale cached pr.base.sha (main~1)
+        # after a direct push advances refs/heads/main. `main()` must resolve the
+        # live base tip via GET /git/ref/heads/<base_ref> and reject genuine mid-merge moves.
+        stale_sha = "a" * 40
+        live_sha = "b" * 40
+        moved_sha = "c" * 40
+        head_sha = "d" * 40
+
+        seen_paths = []
+
+        def fake_api(_api_base, _token, method, path, payload=None):
+            seen_paths.append((method, path))
+            if path.endswith("/collaborators/alice/permission"):
+                return {"permission": "write"}
+            if path.endswith("/pulls/1608"):
+                return {
+                    "number": 1608,
+                    "title": "Test stale base.sha",
+                    "state": "open",
+                    "draft": False,
+                    "mergeable": True,
+                    "mergeable_state": "clean",
+                    "base": {"ref": "release/v1.0", "sha": stale_sha},
+                    "head": {"sha": head_sha},
+                }
+            if path.endswith("/git/ref/heads/release/v1.0"):
+                return {"object": {"type": "commit", "sha": live_sha}}
+            if path.endswith("/issues/1608/comments"):
+                return {}
+            raise AssertionError(f"unexpected API call: {method} {path}")
+
+        captured = {}
+
+        def fake_exec(bare_dir, remote, token, bolt_bin, pr_num, base_ref, exp_base, exp_head, title, commenter, mode, before_push, server_url="https://github.com"):
+            captured["exp_base"] = exp_base
+            captured["base_ref"] = base_ref
+            before_push()
+            return {
+                "plain_commit_sha": "e" * 40,
+                "stamped_commit_sha": "f" * 40,
+                "blake3_id": "9" * 64,
+                "mode": mode,
+                "pr_commit_count": 1,
+                "pr_author_stamped_count": 1,
+            }
+
+        env = {
+            "COMMENT_BODY": "/bolt-merge",
+            "GITHUB_REPOSITORY": "dotnet/Nerdbank.GitVersioning",
+            "PR_NUMBER": "1608",
+            "COMMENTER": "alice",
+            "GITHUB_TOKEN": "tok",
+            "GITHUB_SERVER_URL": "https://github.com",
+        }
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(bm, "gh_api", side_effect=fake_api), \
+             mock.patch.object(bm, "execute_merge_against_remote", side_effect=fake_exec):
+            self.assertEqual(bm.main(), 0)
+        self.assertEqual(captured["exp_base"], live_sha)
+        self.assertEqual(captured["base_ref"], "release/v1.0")
+
+        # Genuine mid-merge move on /git/ref/heads/<base> must still be refused inside recheck().
+        ref_calls = [0]
+
+        def fake_api_moved(_api_base, _token, method, path, payload=None):
+            if path.endswith("/git/ref/heads/release/v1.0"):
+                ref_calls[0] += 1
+                return {"object": {"type": "commit", "sha": live_sha if ref_calls[0] == 1 else moved_sha}}
+            return fake_api(_api_base, _token, method, path, payload)
+
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch.object(bm, "gh_api", side_effect=fake_api_moved), \
+             mock.patch.object(bm, "execute_merge_against_remote", side_effect=fake_exec):
+            self.assertEqual(bm.main(), 1)
+
+        # Non-commit ref object (e.g. tag) must be refused.
+        with mock.patch.object(bm, "gh_api", return_value={"object": {"type": "tag", "sha": live_sha}}):
+            with self.assertRaisesRegex(RuntimeError, "does not point to a commit"):
+                bm.fetch_live_base_sha("https://api.github.com", "tok", "o/r", "main")
 
     def test_end_to_end_bare_merge_squash_and_refusals(self):
         bolt_bin = shutil.which("git-bolt") or str(Path.home() / ".cargo/bin/git-bolt")
