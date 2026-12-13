@@ -68,6 +68,8 @@ Public repositories that exist to test, benchmark, and verify our projects. They
 
 - **[`servil-software-factory/bench-hashes`](https://github.com/servil-software-factory/bench-hashes)** — Cross-machine hash benchmarking suite and published performance maps used to verify BLAKE3-Servil's speed claims and run A/B regression checks.
 
+- **[`servil-software-factory/bench-sigs`](https://github.com/servil-software-factory/bench-sigs)** — Cross-machine post-quantum signature benchmarking suite and interactive Pareto trade-off maps ([live page](https://servil-software-factory.github.io/bench-sigs/)) comparing BLINCS against ML-DSA, SLH-DSA, Falcon, FAEST, Ed25519, and ECDSA on native hardware.
+
 - **[`servil-software-factory/hash-function-survey`](https://github.com/servil-software-factory/hash-function-survey)** — Interactive web page and Typst PDF of *Lessons from the History of Attacks on Secure Hash Functions* ([live page](https://servil-software-factory.github.io/hash-function-survey/)).
 
 ### Experimental Projects (Not Supported)
