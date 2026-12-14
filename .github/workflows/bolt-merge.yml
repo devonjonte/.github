@@ -41,10 +41,10 @@ jobs:
       PR_NUMBER: ${{ github.event.issue.number }}
       COMMENTER: ${{ github.event.comment.user.login }}
       COMMENT_BODY: ${{ github.event.comment.body }}
-      GIT_BOLT_RELEASE_URL: https://github.com/servil-software-factory/git-bolt/releases/download/v1.2.1%2Bblake3-2568db003072d1873a5421bb06fb47605848f7589e3de23265c790e6154ee8cd/git-bolt-x86_64-unknown-linux-gnu
-      GIT_BOLT_SHA256: 0fc57fbccdff8dda53f429a80b6c857e35bc8634b23b8fc73655df76df7b25b9
+      GIT_BOLT_RELEASE_URL: https://github.com/servil-software-factory/git-bolt/releases/download/v1.3.0%2Bblake3-eac202bc277e4893a1b4e60d2614218e7ecc7f9a89136ca967d9fc79ac178efd/git-bolt-x86_64-unknown-linux-gnu
+      GIT_BOLT_SHA256: 0c93c9176f2a0ef8978361613b600f03b7f85fa83409adcc19e943c5742fb1eb
     steps:
-      - name: Download and SHA-256-verify git-bolt 1.2.1 binary
+      - name: Download and SHA-256-verify git-bolt 1.3.0 binary
         shell: bash
         run: |
           set -euo pipefail
