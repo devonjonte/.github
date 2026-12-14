@@ -23,6 +23,7 @@ Uses Python 3 standard library only. Never prints API keys.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as dt
 import hashlib
 import json
@@ -37,6 +38,123 @@ from pathlib import Path
 
 SCHEMA = "ssf-preregistered-audit-v1"
 DEFAULT_API_URL = "https://openrouter.ai/api/v1/chat/completions"
+DEFAULT_MODELS_URL = "https://openrouter.ai/api/v1/models"
+DEFAULT_MAX_TOKENS = 128_000
+DEFAULT_MIN_OUTPUT_TOKENS = 32_000
+MIN_SAFE_MAX_TOKENS = 65_536
+MIN_REASONING_BUDGET = 16_384
+MAX_RECOMMENDED_PARTITION_BYTES = 180_000
+DEFAULT_TIMEOUT_SECONDS = 900
+
+
+def supports_explicit_reasoning_cap(model_id: str) -> bool:
+    """Empirically verified OpenRouter rule: Anthropic & Google honor `reasoning.max_tokens`
+    to bound reasoning strictly below `max_tokens`; OpenAI ignores `reasoning.max_tokens`
+    and requires `reasoning.effort`."""
+    low = model_id.lower()
+    return low.startswith("anthropic/") or low.startswith("google/")
+
+
+def resolve_token_budget(model_cfg: dict, provider_cap: int | None = None) -> dict:
+    """Resolve safe completion & reasoning token budgets so reasoning cannot starve the final report.
+
+    - Never omits `max_tokens` (avoids OpenRouter's silent 65,536-token default ceiling).
+    - Clamps `max_tokens` to `provider_cap` when provider metadata is available.
+    - For models honoring `reasoning.max_tokens` (`anthropic/*`, `google/*`), automatically reserves
+      at least `min_output_tokens` (default 32,000) for visible answer text above reasoning.
+    """
+    model_id = str(model_cfg["id"])
+    allow_small = bool(model_cfg.get("allow_small_budget", False))
+    requested_max = int(model_cfg.get("max_tokens") or DEFAULT_MAX_TOKENS)
+    min_output = int(model_cfg.get("min_output_tokens") or DEFAULT_MIN_OUTPUT_TOKENS)
+    effort = str(model_cfg.get("reasoning_effort", "high"))
+
+    if requested_max < MIN_SAFE_MAX_TOKENS and not allow_small:
+        raise ValueError(
+            f"model {model_id!r} sets max_tokens={requested_max} (< {MIN_SAFE_MAX_TOKENS}); "
+            "raise max_tokens (default 128000) or set allow_small_budget=true explicitly"
+        )
+    effective_max = min(requested_max, provider_cap) if provider_cap and provider_cap > 0 else requested_max
+    if min_output < 4096 and not allow_small:
+        raise ValueError(f"model {model_id!r} sets min_output_tokens={min_output} (< 4096)")
+    if effective_max <= min_output:
+        if allow_small:
+            min_output = max(1024, effective_max // 4)
+        else:
+            raise ValueError(
+                f"model {model_id!r} effective max_tokens={effective_max} leaves no reasoning room above min_output_tokens={min_output}"
+            )
+
+    explicit_rcap = model_cfg.get("reasoning_max_tokens")
+    if explicit_rcap is not None:
+        rcap = int(explicit_rcap)
+        max_allowed_rcap = effective_max - min_output
+        if rcap > max_allowed_rcap:
+            if allow_small:
+                rcap = max_allowed_rcap
+            else:
+                raise ValueError(
+                    f"model {model_id!r} reasoning_max_tokens={rcap} exceeds max_tokens - min_output_tokens ({max_allowed_rcap})"
+                )
+        reasoning_param: dict = {"max_tokens": max(1024, rcap)}
+    elif supports_explicit_reasoning_cap(model_id) and effort in ("high", "xhigh", "medium", "low"):
+        cap_room = effective_max - min_output
+        if cap_room < MIN_REASONING_BUDGET and not allow_small:
+            raise ValueError(
+                f"model {model_id!r} leaves only {cap_room} reasoning tokens (< {MIN_REASONING_BUDGET}); "
+                "raise max_tokens or lower min_output_tokens"
+            )
+        scale = {"xhigh": 1.0, "high": 1.0, "medium": 0.65, "low": 0.35}[effort]
+        rcap = max(MIN_REASONING_BUDGET if not allow_small else 1024, int(cap_room * scale))
+        rcap = min(rcap, cap_room)
+        reasoning_param = {"max_tokens": rcap}
+    else:
+        reasoning_param = {"effort": effort}
+
+    return {
+        "max_tokens": effective_max,
+        "min_output_tokens": min_output,
+        "reasoning": reasoning_param,
+        "reasoning_effort": effort,
+    }
+
+
+def make_ceiling_recovery_budget(budget: dict) -> dict:
+    """Compute a tighter single-shot fallback budget after `finish_reason == 'length'` or 0-byte output."""
+    max_tok = int(budget["max_tokens"])
+    reasoning = dict(budget["reasoning"])
+    if "max_tokens" in reasoning:
+        prev_cap = int(reasoning["max_tokens"])
+        new_cap = max(MIN_REASONING_BUDGET, min(prev_cap // 2, max_tok // 2))
+        new_cap = min(new_cap, max(1024, max_tok - max(int(budget["min_output_tokens"]), 32_000)))
+        reasoning = {"max_tokens": new_cap}
+    else:
+        prev_eff = str(reasoning.get("effort", "high"))
+        reasoning = {"effort": "medium" if prev_eff in ("high", "xhigh") else "low"}
+    return {**budget, "reasoning": reasoning}
+
+
+def fetch_provider_model_caps(api_url: str) -> dict[str, dict]:
+    """Best-effort fetch of live OpenRouter model metadata (`max_completion_tokens`, `supported_parameters`)."""
+    if "openrouter.ai" not in api_url:
+        return {}
+    try:
+        req = urllib.request.Request(DEFAULT_MODELS_URL, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            rows = json.loads(r.read().decode("utf-8")).get("data") or []
+        out: dict[str, dict] = {}
+        for row in rows:
+            mid = row.get("id")
+            if not mid:
+                continue
+            tp = row.get("top_provider") or {}
+            out[mid] = {
+                "max_completion_tokens": tp.get("max_completion_tokens"),
+                "supported_parameters": set(row.get("supported_parameters") or []),
+            }
+        return out
+    except Exception:
+        return {}
 
 
 def sha256_hex(data: bytes) -> str:
@@ -132,6 +250,12 @@ def build_prompts(manifest_path: Path, repo: Path, out_dir: Path) -> dict:
     for part in manifest["partitions"]:
         name = part["name"]
         raw = assemble_partition_prompt(manifest, manifest_dir, repo, part)
+        if len(raw) > MAX_RECOMMENDED_PARTITION_BYTES and not part.get("allow_oversized_partition", False):
+            raise ValueError(
+                f"partition {name!r} is {len(raw):,} bytes (> {MAX_RECOMMENDED_PARTITION_BYTES:,} byte cap); "
+                "split into smaller partitions so reasoning models do not exhaust completion budgets "
+                "(or set allow_oversized_partition=true explicitly)"
+            )
         s256 = sha256_hex(raw)
         b3 = blake3_hex_optional(raw)
         prompt_file = prompts_dir / f"{slugify(name)}.txt"
@@ -149,6 +273,11 @@ def build_prompts(manifest_path: Path, repo: Path, out_dir: Path) -> dict:
             }
         )
 
+    resolved_models: list[dict] = []
+    for m in manifest["models"]:
+        budget = resolve_token_budget(m)
+        resolved_models.append({**m, "resolved_budget": budget})
+
     lock = {
         "schema": SCHEMA,
         "release": manifest["release"],
@@ -156,7 +285,7 @@ def build_prompts(manifest_path: Path, repo: Path, out_dir: Path) -> dict:
         "base_ref": manifest.get("base_ref"),
         "candidate_commit": manifest["candidate_commit"],
         "candidate_bolt_id": manifest["candidate_bolt_id"],
-        "models": manifest["models"],
+        "models": resolved_models,
         "prompts": prompt_records,
     }
     (out_dir / "prompts.json").write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
@@ -185,11 +314,15 @@ def build_prompts(manifest_path: Path, repo: Path, out_dir: Path) -> dict:
         "- **Locked prompt digests:** [`prompts.json`](prompts.json)",
         "",
         "## Pre-Registered Models & Parameters",
-        "| Model ID | Reasoning Effort | Temperature |",
-        "|---|---|---|",
+        "| Model ID | Max Tokens | Reasoning Budget / Effort | Reserved Output | Temperature |",
+        "|---|---:|---|---:|---|",
     ]
-    for m in manifest["models"]:
-        lines.append(f"| `{m['id']}` | `{m.get('reasoning_effort', 'high')}` | `{m.get('temperature', 0.2)}` |")
+    for m in resolved_models:
+        b = m["resolved_budget"]
+        r_desc = f"`max_tokens={b['reasoning']['max_tokens']:,}`" if "max_tokens" in b["reasoning"] else f"`effort={b['reasoning']['effort']}`"
+        lines.append(
+            f"| `{m['id']}` | `{b['max_tokens']:,}` | {r_desc} | `{b['min_output_tokens']:,}` | `{m.get('temperature', 0.2)}` |"
+        )
 
     lines += [
         "",
@@ -236,6 +369,7 @@ def build_prompts(manifest_path: Path, repo: Path, out_dir: Path) -> dict:
         "",
         "## Disposition Rules (Stated Upfront)",
         "- Every finding is verified at primary source and classified `FIXED`, `REFUTED-AT-SOURCE`, or `ACCEPTED-LIMIT`.",
+        "- Explicit completion budgets (`max_tokens` + reserved output headroom above reasoning) are enforced automatically; if a run still finishes with `finish_reason=length` or 0-byte text, one pre-registered ceiling-recovery fallback runs at halved reasoning budget while archiving and accounting for **both** attempts verbatim in `runs.json` and `REPORT.md`.",
         "- Complete unedited raw reports, wall-clock duration, token counts, and USD cost are published in `REPORT.md` after remediation of any serious issue affecting current users.",
         "",
     ]
@@ -255,14 +389,25 @@ def resolve_openrouter_key() -> str:
     raise RuntimeError("OPENROUTER_API_KEY not set and no local OpenRouter key file found")
 
 
-def stream_openrouter(api_url: str, api_key: str, model_cfg: dict, prompt_text: str, timeout_s: int = 360) -> dict:
-    payload = {
+def stream_openrouter(
+    api_url: str,
+    api_key: str,
+    model_cfg: dict,
+    prompt_text: str,
+    timeout_s: int = DEFAULT_TIMEOUT_SECONDS,
+    budget: dict | None = None,
+    supported_params: set[str] | None = None,
+) -> dict:
+    resolved = budget or resolve_token_budget(model_cfg)
+    payload: dict = {
         "model": model_cfg["id"],
         "messages": [{"role": "user", "content": prompt_text}],
-        "temperature": model_cfg.get("temperature", 0.2),
-        "reasoning": {"effort": model_cfg.get("reasoning_effort", "high")},
+        "max_tokens": resolved["max_tokens"],
+        "reasoning": resolved["reasoning"],
         "stream": True,
     }
+    if supported_params is None or "temperature" in supported_params:
+        payload["temperature"] = model_cfg.get("temperature", 0.2)
     req = urllib.request.Request(
         api_url,
         data=json.dumps(payload).encode("utf-8"),
@@ -273,6 +418,7 @@ def stream_openrouter(api_url: str, api_key: str, model_cfg: dict, prompt_text: 
     chunks: list[str] = []
     usage: dict = {}
     resp_id = ""
+    finish_reason = ""
     with urllib.request.urlopen(req, timeout=timeout_s) as r:
         for raw_line in r:
             line = raw_line.decode("utf-8", errors="ignore").strip()
@@ -290,6 +436,8 @@ def stream_openrouter(api_url: str, api_key: str, model_cfg: dict, prompt_text: 
             if obj.get("usage"):
                 usage = obj["usage"]
             for ch in obj.get("choices") or []:
+                if ch.get("finish_reason"):
+                    finish_reason = str(ch["finish_reason"])
                 delta = (ch.get("delta") or {}).get("content")
                 if delta:
                     chunks.append(delta)
@@ -299,6 +447,9 @@ def stream_openrouter(api_url: str, api_key: str, model_cfg: dict, prompt_text: 
     comp_details = usage.get("completion_tokens_details") or {}
     return {
         "response_id": resp_id,
+        "finish_reason": finish_reason or "unknown",
+        "max_tokens_sent": resolved["max_tokens"],
+        "reasoning_sent": resolved["reasoning"],
         "started_utc": started_utc,
         "finished_utc": finished_utc,
         "elapsed_seconds": elapsed,
@@ -310,7 +461,107 @@ def stream_openrouter(api_url: str, api_key: str, model_cfg: dict, prompt_text: 
     }
 
 
-def run_audits(manifest_path: Path, repo: Path, out_dir: Path, api_url: str, timeout_s: int) -> dict:
+def _run_model_partitions(
+    m: dict,
+    partitions: list[dict],
+    assembled: dict[str, bytes],
+    expected_by_name: dict[str, str],
+    out_dir: Path,
+    api_url: str,
+    api_key: str,
+    timeout_s: int,
+    provider_meta: dict[str, dict],
+) -> list[dict]:
+    pmeta = provider_meta.get(m["id"]) or {}
+    base_budget = resolve_token_budget(m, provider_cap=pmeta.get("max_completion_tokens"))
+    supported_params = pmeta.get("supported_parameters") or None
+    model_runs: list[dict] = []
+
+    for part in partitions:
+        pname = part["name"]
+        prompt_text = assembled[pname].decode("utf-8")
+        res = stream_openrouter(api_url, api_key, m, prompt_text, timeout_s=timeout_s, budget=base_budget, supported_params=supported_params)
+        text = res.pop("text")
+        hit_ceiling = res["finish_reason"] == "length" or len(text.strip()) == 0
+        raw_bytes = text.encode("utf-8")
+
+        if not hit_ceiling:
+            raw_rel = f"raw/{slugify(m['id'])}--{slugify(pname)}.raw.md"
+            (out_dir / raw_rel).write_bytes(raw_bytes)
+            rec = {
+                "model": m["id"],
+                "partition": pname,
+                "attempt": 1,
+                "prompt_sha256": expected_by_name[pname],
+                "raw_file": raw_rel,
+                "raw_sha256": sha256_hex(raw_bytes),
+                "raw_blake3": blake3_hex_optional(raw_bytes),
+                **res,
+            }
+            model_runs.append(rec)
+            print(
+                f"{m['id']} [{pname}]: {rec['elapsed_seconds']}s, finish={rec['finish_reason']}, "
+                f"prompt={rec['prompt_tokens']} comp={rec['completion_tokens']} "
+                f"(reasoning={rec['reasoning_tokens']}), ${rec['cost_usd']:.4f} -> {raw_rel}",
+                flush=True,
+            )
+            continue
+
+        # Pre-registered automatic ceiling recovery: archive attempt 1 verbatim & retry once with halved reasoning cap.
+        raw_rel_1 = f"raw/{slugify(m['id'])}--{slugify(pname)}.attempt1.raw.md"
+        (out_dir / raw_rel_1).write_bytes(raw_bytes)
+        rec1 = {
+            "model": m["id"],
+            "partition": pname,
+            "attempt": 1,
+            "ceiling_recovery_triggered": True,
+            "prompt_sha256": expected_by_name[pname],
+            "raw_file": raw_rel_1,
+            "raw_sha256": sha256_hex(raw_bytes),
+            "raw_blake3": blake3_hex_optional(raw_bytes),
+            **res,
+        }
+        model_runs.append(rec1)
+        print(
+            f"WARN {m['id']} [{pname}] attempt 1 hit ceiling (finish={rec1['finish_reason']}, bytes={len(raw_bytes)}); "
+            f"archived -> {raw_rel_1}, running pre-registered recovery attempt 2...",
+            flush=True,
+        )
+
+        rec_budget = make_ceiling_recovery_budget(base_budget)
+        res2 = stream_openrouter(api_url, api_key, m, prompt_text, timeout_s=timeout_s, budget=rec_budget, supported_params=supported_params)
+        raw_bytes_2 = res2.pop("text").encode("utf-8")
+        raw_rel_2 = f"raw/{slugify(m['id'])}--{slugify(pname)}.raw.md"
+        (out_dir / raw_rel_2).write_bytes(raw_bytes_2)
+        rec2 = {
+            "model": m["id"],
+            "partition": pname,
+            "attempt": 2,
+            "recovery_from_attempt": 1,
+            "prompt_sha256": expected_by_name[pname],
+            "raw_file": raw_rel_2,
+            "raw_sha256": sha256_hex(raw_bytes_2),
+            "raw_blake3": blake3_hex_optional(raw_bytes_2),
+            **res2,
+        }
+        model_runs.append(rec2)
+        print(
+            f"{m['id']} [{pname}] attempt 2: {rec2['elapsed_seconds']}s, finish={rec2['finish_reason']}, "
+            f"prompt={rec2['prompt_tokens']} comp={rec2['completion_tokens']} "
+            f"(reasoning={rec2['reasoning_tokens']}), ${rec2['cost_usd']:.4f} -> {raw_rel_2}",
+            flush=True,
+        )
+    return model_runs
+
+
+def run_audits(
+    manifest_path: Path,
+    repo: Path,
+    out_dir: Path,
+    api_url: str,
+    timeout_s: int,
+    parallel_models: bool = True,
+) -> dict:
     manifest = load_manifest(manifest_path)
     lock_path = out_dir / "prompts.json"
     if not lock_path.is_file():
@@ -329,32 +580,55 @@ def run_audits(manifest_path: Path, repo: Path, out_dir: Path, api_url: str, tim
         assembled[part["name"]] = raw
 
     api_key = resolve_openrouter_key()
+    provider_meta = fetch_provider_model_caps(api_url)
     raw_dir = out_dir / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
+    t_wall0 = time.monotonic()
     runs: list[dict] = []
-    for m in manifest["models"]:
-        for part in manifest["partitions"]:
-            pname = part["name"]
-            res = stream_openrouter(api_url, api_key, m, assembled[pname].decode("utf-8"), timeout_s=timeout_s)
-            raw_bytes = res.pop("text").encode("utf-8")
-            raw_rel = f"raw/{slugify(m['id'])}--{slugify(pname)}.raw.md"
-            (out_dir / raw_rel).write_bytes(raw_bytes)
-            rec = {
-                "model": m["id"],
-                "partition": pname,
-                "prompt_sha256": expected_by_name[pname],
-                "raw_file": raw_rel,
-                "raw_sha256": sha256_hex(raw_bytes),
-                "raw_blake3": blake3_hex_optional(raw_bytes),
-                **res,
-            }
-            runs.append(rec)
-            print(
-                f"{m['id']} [{pname}]: {rec['elapsed_seconds']}s, prompt={rec['prompt_tokens']} comp={rec['completion_tokens']} "
-                f"(reasoning={rec['reasoning_tokens']}), ${rec['cost_usd']:.4f} -> {raw_rel}"
+
+    if parallel_models and len(manifest["models"]) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(manifest["models"])) as pool:
+            futs = [
+                pool.submit(
+                    _run_model_partitions,
+                    m,
+                    manifest["partitions"],
+                    assembled,
+                    expected_by_name,
+                    out_dir,
+                    api_url,
+                    api_key,
+                    timeout_s,
+                    provider_meta,
+                )
+                for m in manifest["models"]
+            ]
+            for fut in futs:
+                runs.extend(fut.result())
+    else:
+        for m in manifest["models"]:
+            runs.extend(
+                _run_model_partitions(
+                    m,
+                    manifest["partitions"],
+                    assembled,
+                    expected_by_name,
+                    out_dir,
+                    api_url,
+                    api_key,
+                    timeout_s,
+                    provider_meta,
+                )
             )
 
-    summary = {"schema": SCHEMA, "release": manifest["release"], "candidate_commit": manifest["candidate_commit"], "runs": runs}
+    parallel_wall = round(time.monotonic() - t_wall0, 2)
+    summary = {
+        "schema": SCHEMA,
+        "release": manifest["release"],
+        "candidate_commit": manifest["candidate_commit"],
+        "parallel_wall_clock_seconds": parallel_wall,
+        "runs": runs,
+    }
     (out_dir / "runs.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
 
@@ -370,24 +644,31 @@ def render_report(manifest_path: Path, out_dir: Path) -> Path:
     tot_rt = sum(int(r["reasoning_tokens"]) for r in runs)
     tot_usd = sum(float(r["cost_usd"]) for r in runs)
 
+    par_s = runs_data.get("parallel_wall_clock_seconds")
     lines = [
         f"# Published Security & Correctness Audit Report: {manifest['release']}",
         "",
         f"- **Repository:** {manifest['repository']}",
         f"- **Pre-registration:** [`PREREGISTRATION.md`](PREREGISTRATION.md)",
         f"- **Candidate commit:** `{manifest['candidate_commit']}` (`git-bolt` BLAKE3 `{manifest['candidate_bolt_id']}`)",
+    ]
+    if par_s is not None:
+        lines.append(f"- **Overall parallel wall-clock time:** `{float(par_s):.2f} s` (sum of per-run wall-clock times: `{tot_s:.2f} s`)")
+    lines += [
         "",
         "## Execution Metrics (Wall-Clock Time, Tokens, USD)",
-        "| Model | Partition | Wall-Clock (s) | Prompt Tok | Completion Tok | Reasoning Tok | Cost (USD) | Raw Report |",
-        "|---|---|---:|---:|---:|---:|---:|---|",
+        "| Model | Partition | Finish | Wall-Clock (s) | Prompt Tok | Completion Tok | Reasoning Tok | Cost (USD) | Raw Report |",
+        "|---|---|---|---:|---:|---:|---:|---:|---|",
     ]
     for r in runs:
+        fin = r.get("finish_reason", "stop")
+        part_label = f"`{r['partition']}`" + (f" (attempt {r['attempt']})" if r.get("attempt", 1) > 1 or r.get("ceiling_recovery_triggered") else "")
         lines.append(
-            f"| `{r['model']}` | `{r['partition']}` | {r['elapsed_seconds']:.2f} | {r['prompt_tokens']:,} | "
+            f"| `{r['model']}` | {part_label} | `{fin}` | {r['elapsed_seconds']:.2f} | {r['prompt_tokens']:,} | "
             f"{r['completion_tokens']:,} | {r['reasoning_tokens']:,} | ${r['cost_usd']:.4f} | [`{r['raw_file']}`]({r['raw_file']}) |"
         )
     lines += [
-        f"| **Total** | **{len(runs)} run(s)** | **{tot_s:.2f}** | **{tot_pt:,}** | **{tot_ct:,}** | **{tot_rt:,}** | **${tot_usd:.4f}** | |",
+        f"| **Total** | **{len(runs)} run(s)** | | **{tot_s:.2f}** | **{tot_pt:,}** | **{tot_ct:,}** | **{tot_rt:,}** | **${tot_usd:.4f}** | |",
         "",
         "## Primary-Source Finding Disposition Ledger",
         "*(Fill in every finding from each raw report after verifying at primary source and remediating user-affecting defects.)*",
@@ -415,7 +696,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--repo", required=True, type=Path)
     r.add_argument("--out-dir", required=True, type=Path)
     r.add_argument("--api-url", default=DEFAULT_API_URL)
-    r.add_argument("--timeout", type=int, default=360)
+    r.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
+    r.add_argument("--sequential", action="store_true", help="Run model families sequentially instead of in parallel")
 
     rep = sub.add_parser("report", help="Render REPORT.md from runs.json")
     rep.add_argument("--manifest", required=True, type=Path)
@@ -426,7 +708,7 @@ def main(argv: list[str] | None = None) -> int:
         lock = build_prompts(args.manifest, args.repo, args.out_dir)
         print(f"Built {len(lock['prompts'])} prompt(s) -> {args.out_dir / 'PREREGISTRATION.md'}")
     elif args.cmd == "run":
-        run_audits(args.manifest, args.repo, args.out_dir, args.api_url, args.timeout)
+        run_audits(args.manifest, args.repo, args.out_dir, args.api_url, args.timeout, parallel_models=not args.sequential)
     elif args.cmd == "report":
         p = render_report(args.manifest, args.out_dir)
         print(f"Wrote {p}")

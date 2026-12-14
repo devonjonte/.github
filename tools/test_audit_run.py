@@ -125,6 +125,149 @@ class AuditRunTests(unittest.TestCase):
             self.assertIn("**21,000**", txt)
             self.assertIn("**$0.3750**", txt)
 
+    def test_token_budget_guardrails_reserve_output_headroom_and_reject_oversized_partitions(self):
+        # Anthropic & Google default to 128k max_tokens with 32k reserved output -> 96k reasoning cap.
+        c = audit_run.resolve_token_budget({"id": "anthropic/claude-fable-5.2", "reasoning_effort": "high"})
+        self.assertEqual(c["max_tokens"], 128_000)
+        self.assertEqual(c["min_output_tokens"], 32_000)
+        self.assertEqual(c["reasoning"], {"max_tokens": 96_000})
+
+        g = audit_run.resolve_token_budget({"id": "google/gemini-4-neon", "reasoning_effort": "high"})
+        self.assertEqual(g["max_tokens"], 128_000)
+        self.assertEqual(g["reasoning"], {"max_tokens": 96_000})
+
+        # OpenAI honors effort (ignores reasoning.max_tokens) while still getting explicit 128k max_tokens!
+        o = audit_run.resolve_token_budget({"id": "openai/gpt-6.3-astra", "reasoning_effort": "high"})
+        self.assertEqual(o["max_tokens"], 128_000)
+        self.assertEqual(o["reasoning"], {"effort": "high"})
+
+        # Clamps safely when provider_cap < requested max_tokens while keeping 32k output reserve.
+        clamped = audit_run.resolve_token_budget({"id": "anthropic/claude-fable-5.2"}, provider_cap=80_000)
+        self.assertEqual(clamped["max_tokens"], 80_000)
+        self.assertEqual(clamped["reasoning"], {"max_tokens": 48_000})
+
+        # Rejects dangerously low max_tokens or reasoning_max_tokens leaving insufficient output headroom.
+        with self.assertRaisesRegex(ValueError, "max_tokens"):
+            audit_run.resolve_token_budget({"id": "anthropic/claude-fable-5.2", "max_tokens": 32_000})
+        with self.assertRaisesRegex(ValueError, "reasoning_max_tokens"):
+            audit_run.resolve_token_budget({"id": "anthropic/claude-fable-5.2", "max_tokens": 128_000, "reasoning_max_tokens": 120_000})
+
+        # Oversized partition (> 180 KiB) rejected at build time BEFORE spending any tokens!
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo, _, c2 = self._make_git_repo(root)
+            (repo / "huge.rs").write_text("x" * 190_000 + "\n", encoding="utf-8")
+            env = {"PATH": "/opt/homebrew/bin:/usr/bin:/bin", "LC_ALL": "C"}
+            subprocess.run(["git", "add", "huge.rs"], cwd=repo, env=env, check=True)
+            subprocess.run(["git", "commit", "-m", "huge", "--quiet"], cwd=repo, env=env, check=True)
+            c3 = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, env=env, text=True).strip()
+            audit_dir = root / "audit"
+            audit_dir.mkdir()
+            (audit_dir / "tpl.txt").write_text("{{CONTEXT}}", encoding="utf-8")
+            mpath = audit_dir / "manifest.json"
+            mpath.write_text(
+                json.dumps(
+                    {
+                        "schema": audit_run.SCHEMA,
+                        "release": "v0.1.0",
+                        "repository": "https://github.com/servil-software-factory/example",
+                        "candidate_commit": c3,
+                        "candidate_bolt_id": "a" * 64,
+                        "models": [{"id": "anthropic/claude-fable-5.2"}],
+                        "partitions": [{"name": "huge", "template": "tpl.txt", "mode": "git-files", "paths": ["huge.rs"]}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "byte cap"):
+                audit_run.build_prompts(mpath, repo, root / "out")
+
+    def test_ceiling_recovery_archives_attempt1_and_retries_once_with_halved_reasoning(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        seen_payloads: list[dict] = []
+
+        class MockOpenRouter(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                seen_payloads.append(body)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if len(seen_payloads) == 1:
+                    # Simulate Run #4: 0 visible text, finish_reason="length", reasoning hit ceiling!
+                    chunk = {
+                        "id": "gen-attempt1",
+                        "choices": [{"delta": {"content": ""}, "finish_reason": "length"}],
+                        "usage": {"prompt_tokens": 1000, "completion_tokens": 128000, "completion_tokens_details": {"reasoning_tokens": 128000}, "cost": 1.25},
+                    }
+                else:
+                    chunk = {
+                        "id": "gen-attempt2",
+                        "choices": [{"delta": {"content": "# Audit PASS\nAll checked.\n"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 1000, "completion_tokens": 5000, "completion_tokens_details": {"reasoning_tokens": 4000}, "cost": 0.40},
+                    }
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+
+        srv = HTTPServer(("127.0.0.1", 0), MockOpenRouter)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                repo, _, c2 = self._make_git_repo(root)
+                audit_dir = root / "audit"
+                audit_dir.mkdir()
+                (audit_dir / "tpl.txt").write_text("Audit {{CONTEXT}}", encoding="utf-8")
+                mpath = audit_dir / "manifest.json"
+                mpath.write_text(
+                    json.dumps(
+                        {
+                            "schema": audit_run.SCHEMA,
+                            "release": "v0.1.0",
+                            "repository": "https://github.com/servil-software-factory/example",
+                            "candidate_commit": c2,
+                            "candidate_bolt_id": "a" * 64,
+                            "models": [{"id": "anthropic/claude-fable-5.2", "reasoning_effort": "high"}],
+                            "partitions": [{"name": "core", "template": "tpl.txt", "mode": "git-files", "paths": ["lib.rs"]}],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                out_dir = root / "out"
+                audit_run.build_prompts(mpath, repo, out_dir)
+                orig_key = audit_run.os.environ.get("OPENROUTER_API_KEY")
+                audit_run.os.environ["OPENROUTER_API_KEY"] = "sk-or-v1-test-dummy"
+                try:
+                    summary = audit_run.run_audits(mpath, repo, out_dir, f"http://127.0.0.1:{port}/v1/chat/completions", 15, parallel_models=False)
+                finally:
+                    if orig_key is None:
+                        audit_run.os.environ.pop("OPENROUTER_API_KEY", None)
+                    else:
+                        audit_run.os.environ["OPENROUTER_API_KEY"] = orig_key
+
+                self.assertEqual(len(seen_payloads), 2)
+                self.assertEqual(seen_payloads[0]["max_tokens"], 128_000)
+                self.assertEqual(seen_payloads[0]["reasoning"], {"max_tokens": 96_000})
+                self.assertEqual(seen_payloads[1]["reasoning"], {"max_tokens": 48_000})
+                self.assertEqual(len(summary["runs"]), 2)
+                self.assertTrue(summary["runs"][0]["ceiling_recovery_triggered"])
+                self.assertEqual(summary["runs"][0]["raw_file"], "raw/anthropic_claude-fable-5.2--core.attempt1.raw.md")
+                self.assertEqual(summary["runs"][1]["finish_reason"], "stop")
+                self.assertIn("Audit PASS", (out_dir / summary["runs"][1]["raw_file"]).read_text(encoding="utf-8"))
+                rep = audit_run.render_report(mpath, out_dir).read_text(encoding="utf-8")
+                self.assertIn("$1.6500", rep)
+                self.assertIn("attempt 2", rep)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
