@@ -8,9 +8,14 @@ Across Servil Software Factory repositories, every pre-release security and corr
 
 ## The Three Stages
 
-### 1. Pre-Register (committed and pushed *before* running any audit model)
+### 1. Pre-Register & Publish Publicly (committed, pushed, and externally timestamped *before* running any audit model)
 
-Before spending a single audit token on a release candidate, commit `audits/<release>/manifest.json`, its prompt template(s), and the generated `audits/<release>/PREREGISTRATION.md` to the repository (or to a public pre-registration commit/tag).
+Before spending a single audit token on a release candidate:
+1. Commit and push `audits/<release>/manifest.json`, its prompt template(s), `audits/<release>/prompts.json`, and the generated `audits/<release>/PREREGISTRATION.md` (which links directly to `manifest.json`, `prompts.json`, each prompt template verbatim, and every exact file at the pinned candidate commit).
+2. **Publish the pre-registration statement to independent third-party archivable venues** — never rely solely on a mutable repository branch or on the maintainer's word:
+   - Post the permanent commit URL of `PREREGISTRATION.md`, the pre-registration commit's canonical `git-bolt` BLAKE3 ID, and the audited candidate's `git-bolt` BLAKE3 ID publicly (for example on X and Bluesky) so anyone can archive them immediately.
+   - Submit the permanent commit URLs (`PREREGISTRATION.md` and `prompts.json`) to an independent public archive (such as the Internet Archive Wayback Machine) and record the returned snapshot URLs in the audit report.
+   - Optionally push an immutable digest-bound pre-registration tag (`audit-prereg-<release>+blake3-<64-hex>`).
 
 A valid pre-registration contains everything a third party needs to reproduce the **exact prompt and context byte-for-byte**:
 

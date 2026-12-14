@@ -61,8 +61,14 @@ class AuditRunTests(unittest.TestCase):
             lock1 = audit_run.build_prompts(mpath, repo, out1)
             lock2 = audit_run.build_prompts(mpath, repo, out2)
             self.assertEqual(lock1["prompts"], lock2["prompts"])
-            self.assertIn("openai/gpt-5.4", (out1 / "PREREGISTRATION.md").read_text(encoding="utf-8"))
-            self.assertIn(lock1["prompts"][0]["sha256"], (out1 / "PREREGISTRATION.md").read_text(encoding="utf-8"))
+            prereg_txt = (out1 / "PREREGISTRATION.md").read_text(encoding="utf-8")
+            self.assertIn("openai/gpt-5.4", prereg_txt)
+            self.assertIn(lock1["prompts"][0]["sha256"], prereg_txt)
+            self.assertIn("[`tpl.txt`](tpl.txt)", prereg_txt)
+            self.assertIn("[`manifest.json`](manifest.json)", prereg_txt)
+            self.assertIn("[`prompts.json`](prompts.json)", prereg_txt)
+            self.assertIn(f"[`lib.rs`](https://github.com/servil-software-factory/example/blob/{c2}/lib.rs)", prereg_txt)
+            self.assertIn("Audit {{RELEASE}} {{CANDIDATE_COMMIT}} {{PARTITION_NAME}}", prereg_txt)
 
             # Tamper pre-registered hash -> `run_audits` MUST fail closed BEFORE calling API!
             tampered = json.loads((out1 / "prompts.json").read_text(encoding="utf-8"))

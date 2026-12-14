@@ -161,17 +161,28 @@ def build_prompts(manifest_path: Path, repo: Path, out_dir: Path) -> dict:
     }
     (out_dir / "prompts.json").write_text(json.dumps(lock, indent=2) + "\n", encoding="utf-8")
 
+    repo_url = str(manifest["repository"]).rstrip("/")
+    cand = str(manifest["candidate_commit"])
+    base_ref = manifest.get("base_ref")
+    if base_ref:
+        base_enc = str(base_ref).replace("+", "%2B")
+        base_md = f"[`{base_ref}`]({repo_url}/releases/tag/{base_enc})" if str(base_ref).startswith("v") else f"[`{base_ref}`]({repo_url}/tree/{base_ref})"
+    else:
+        base_md = "`clean-room (whole files)`"
+
     lines = [
         f"# Pre-Registration: {manifest['release']} Security & Correctness Audit",
         "",
-        "Committed **before** running any audit model so prompt, context, and model choices are immutable and byte-reproducible.",
+        "Committed and published **before** running any audit model so the target commit, model choices, prompt template, and exact assembled context are immutable and byte-reproducible.",
         "",
-        "## Target",
-        f"- **Repository:** {manifest['repository']}",
+        "## Target & Pre-Registration Artifacts",
+        f"- **Repository:** {repo_url}",
         f"- **Release:** `{manifest['release']}`",
-        f"- **Base ref:** `{manifest.get('base_ref') or 'clean-room (whole files)'}`",
-        f"- **Candidate commit:** `{manifest['candidate_commit']}`",
+        f"- **Base ref:** {base_md}",
+        f"- **Candidate commit:** [`{cand}`]({repo_url}/tree/{cand})",
         f"- **Canonical `git-bolt` BLAKE3 ID:** `{manifest['candidate_bolt_id']}`",
+        f"- **Machine-readable manifest:** [`{manifest_path.name}`]({manifest_path.name})",
+        "- **Locked prompt digests:** [`prompts.json`](prompts.json)",
         "",
         "## Pre-Registered Models & Parameters",
         "| Model ID | Reasoning Effort | Temperature |",
@@ -188,13 +199,39 @@ def build_prompts(manifest_path: Path, repo: Path, out_dir: Path) -> dict:
     ]
     for pr in prompt_records:
         b3_col = f"`{pr['blake3']}`" if pr["blake3"] else "*(n/a)*"
-        lines.append(f"| `{pr['name']}` | `{pr['mode']}` | `{pr['template']}` | {pr['bytes']} | `{pr['sha256']}` | {b3_col} |")
+        tpl = pr["template"]
+        lines.append(f"| `{pr['name']}` | `{pr['mode']}` | [`{tpl}`]({tpl}) | {pr['bytes']} | `{pr['sha256']}` | {b3_col} |")
+
+    lines += ["", "## Exact Context Files per Partition"]
+    for pr in prompt_records:
+        lines.append(f"- **`{pr['name']}`** (`{pr['mode']}`):")
+        for rel_p in pr["paths"]:
+            if rel_p.endswith("/"):
+                lines.append(f"  - [`{rel_p}`]({repo_url}/tree/{cand}/{rel_p.rstrip('/')})")
+            else:
+                lines.append(f"  - [`{rel_p}`]({repo_url}/blob/{cand}/{rel_p})")
+
+    unique_templates: list[str] = []
+    for pr in prompt_records:
+        if pr["template"] not in unique_templates:
+            unique_templates.append(pr["template"])
+    lines += ["", "## Prompt Template(s) Verbatim"]
+    for tpl in unique_templates:
+        tpl_text = (manifest_dir / tpl).read_text(encoding="utf-8").rstrip("\n")
+        fence = "~~~~" if "```" in tpl_text else "```"
+        lines += [
+            f"### [`{tpl}`]({tpl})",
+            f"{fence}text",
+            tpl_text,
+            fence,
+            "",
+        ]
 
     lines += [
-        "",
         "## Reproduce Exact Prompts",
+        "Using [`servil-software-factory/.github/tools/audit_run.py`](https://github.com/servil-software-factory/.github/blob/main/tools/audit_run.py):",
         "```sh",
-        f"python3 tools/audit_run.py build --manifest {manifest_path.name} --repo . --out-dir .",
+        f"python3 audit_run.py build --manifest audits/{manifest['release']}/{manifest_path.name} --repo . --out-dir audits/{manifest['release']}",
         "```",
         "",
         "## Disposition Rules (Stated Upfront)",
