@@ -86,4 +86,4 @@ These controls shrink the relied-upon base. They do not remove every risk:
 
 ---
 
-*Related chapters:* [Chapter 1: Philosophy, Strategy, Style](01-philosophy.md) · [Chapter 2: Causal Testing](02-causal-testing.md) · [Organization Profile & Official Standards](../profile/README.md) · [BLAKE3-Servil Quality Manual (`docs/quality-manual.md`)](https://github.com/servil-software-factory/BLAKE3/blob/main/docs/quality-manual.md#blake3-servil-supply-chain--wall-clock-evidence)
+*Related chapters:* [Chapter 1: Philosophy, Strategy, Style](01-philosophy.md) · [Chapter 2: Causal Testing](02-causal-testing.md) · [Chapter 4: Compiler Checks and Lints](04-compiler-checks-and-lints.md) · [Organization Profile & Official Standards](../profile/README.md) · [BLAKE3-Servil Quality Manual (`docs/quality-manual.md`)](https://github.com/servil-software-factory/BLAKE3/blob/main/docs/quality-manual.md#blake3-servil-supply-chain--wall-clock-evidence)
