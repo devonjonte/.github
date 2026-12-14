@@ -1,0 +1,87 @@
+# Servil Software Factory Manual — Chapter 5: Pre-Registered & Published Pre-Release Audits
+
+Saying "we ran an AI security audit before releasing" proves very little on its own. Without a public record made *before* the models run, a reader cannot tell whether a team cherry-picked one flattering run out of ten, watered down the prompt until it said "PASS", or omitted expensive findings.
+
+Across Servil Software Factory repositories, every pre-release security and correctness audit follows a **three-stage scientific pre-registration and publication protocol** built on plain Git, `git-bolt` BLAKE3 commit identities, and a small deterministic runner ([`tools/audit_run.py`](../tools/audit_run.py)).
+
+---
+
+## The Three Stages
+
+### 1. Pre-Register (committed and pushed *before* running any audit model)
+
+Before spending a single audit token on a release candidate, commit `audits/<release>/manifest.json`, its prompt template(s), and the generated `audits/<release>/PREREGISTRATION.md` to the repository (or to a public pre-registration commit/tag).
+
+A valid pre-registration contains everything a third party needs to reproduce the **exact prompt and context byte-for-byte**:
+
+- **Target identity:** repository URL, comparison base tag (digest-bound `<prev-tag>+blake3-<64-hex>` where applicable), candidate commit SHA, and canonical 64-hex `git-bolt` BLAKE3 commit ID (`git bolt id <candidate>`).
+- **Models and decoding parameters:** exact provider/model identifiers across **at least two distinct model families** (for example `openai/gpt-5.4` and `google/gemini-3.1-pro-preview`), `reasoning.effort` (default `"high"`), `temperature`, and any deterministic partitioning rules used to keep each prompt within model context/latency limits.
+- **Deterministic prompt & context builder:** the checked-in prompt template plus exact file list or `git diff <base>..<head> -- <paths>` specification, the exact reproduction command (`python3 audit_run.py build --manifest audits/<release>/manifest.json ...`), and the exact **SHA-256** (and **BLAKE3** when `b3sum` is available) digest of every assembled prompt payload.
+- **Upfront triage rules:** every auditor claim is treated as a hypothesis, verified at primary source, and classified into one of three dispositions:
+  - `FIXED` — verified real defect; fixed with regression test(s), linking exact PR/commit SHA.
+  - `REFUTED-AT-SOURCE` — checked against exact source/stdlib/platform behavior and shown false, with concrete proof.
+  - `ACCEPTED-LIMIT` — real boundary outside current scope, explicitly documented in `SECURITY.md` / `QUALITY.md`.
+
+Pre-registering before running exposes **zero** vulnerability details — it only commits the target commit, models, and prompt assembly.
+
+---
+
+### 2. Run & Remediate (private embargo while fixing user-affecting issues)
+
+Run each pre-registered `(model, partition)` via [`tools/audit_run.py`](../tools/audit_run.py) (`run` subcommand). The runner verifies that each assembled prompt matches its pre-registered digest before calling the API, streams the response, and records verbatim:
+
+- **Unedited raw model report** (`<model-slug>--<partition>.raw.md`),
+- **Exact wall-clock duration** (`elapsed_seconds`),
+- **Exact token usage** (`prompt_tokens`, `completion_tokens`, `reasoning_tokens`),
+- **Exact USD spent** (`cost_usd` reported by the API),
+- **Response metadata** (`response_id`, `started_utc`, `finished_utc`, SHA-256 of the raw output).
+
+**Responsible-disclosure embargo rule:**
+
+- If an audit discovers a serious security or correctness issue that could be exploited against **current users of an already-released version**, hold publication of the raw report until the issue is fixed, mitigated, or yanked and affected users have a patched release or advisory.
+- *(Optional integrity commitment during multi-day remediation)* Commit the SHA-256 / BLAKE3 hash of each raw model report immediately upon completion so readers can verify later that the published raw reports were never edited or softened during remediation.
+
+---
+
+### 3. Publish (after remediation, linked from `QUALITY.md` and Release Notes)
+
+Once remediation is complete, commit and publish `audits/<release>/REPORT.md`, `audits/<release>/runs.json`, and every unedited `*.raw.md` file under `audits/<release>/` (linked directly from `QUALITY.md` and the GitHub Release notes):
+
+1. **Cost, time, and token disclosure table:** per-run and total wall-clock time, prompt tokens, completion tokens, reasoning tokens, and USD spent.
+2. **Primary-source disposition ledger:** every finding raised by every pre-registered model, its verified classification (`FIXED` / `REFUTED-AT-SOURCE` / `ACCEPTED-LIMIT`), and its exact fix commit/PR or primary-source refutation.
+3. **Complete unedited raw model reports:** published verbatim. If a finding touches an unpatched third-party dependency, redact *only* that exploit detail and mark the redaction explicitly with its tracking reference.
+
+---
+
+## Deterministic Manifest Schema (`audits/<release>/manifest.json`)
+
+```json
+{
+  "schema": "ssf-preregistered-audit-v1",
+  "release": "v2.0.0",
+  "repository": "https://github.com/servil-software-factory/git-bolt",
+  "base_ref": "v1.3.0+blake3-...",
+  "candidate_commit": "<40-or-64-hex>",
+  "candidate_bolt_id": "<64-hex-blake3>",
+  "models": [
+    { "id": "openai/gpt-5.4", "reasoning_effort": "high", "temperature": 0.2 },
+    { "id": "google/gemini-3.1-pro-preview", "reasoning_effort": "high", "temperature": 0.2 }
+  ],
+  "partitions": [
+    {
+      "name": "core-diff",
+      "template": "prompt-template.txt",
+      "mode": "git-diff",
+      "paths": ["src/", "SPEC.md"]
+    }
+  ]
+}
+```
+
+Supported partition `mode` values in [`tools/audit_run.py`](../tools/audit_run.py):
+- `"git-diff"` — deterministic `git -c core.quotepath=false diff --no-ext-diff <base_ref>..<candidate_commit> -- <paths>`.
+- `"git-files"` — deterministic concatenation of `git show <candidate_commit>:<path>` for each listed path in manifest order (for clean-room whole-module audits).
+
+---
+
+*Related chapters:* [Chapter 1: Philosophy, Strategy, Style](01-philosophy.md) · [Chapter 2: Causal Testing](02-causal-testing.md) · [Chapter 3: Supply-Chain Defenses](03-supply-chain.md) · [Chapter 4: Compiler Checks and Lints](04-compiler-checks-and-lints.md) · [Organization Profile & Official Standards](../profile/README.md)

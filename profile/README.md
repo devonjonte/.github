@@ -4,7 +4,7 @@
 
 That is easy to say and hard to do. This page explains how we do it, which projects are ready to depend on today, and which are still experiments.
 
-*New here? Start with the **Servil Software Factory Manual**: **[Chapter 1: Philosophy, Strategy, Style](../manual/01-philosophy.md)**, **[Chapter 2: Causal Testing](../manual/02-causal-testing.md)**, **[Chapter 3: Supply-Chain Defenses](../manual/03-supply-chain.md)**, and **[Chapter 4: Compiler Checks and Lints](../manual/04-compiler-checks-and-lints.md)**.*
+*New here? Start with the **Servil Software Factory Manual**: **[Chapter 1: Philosophy, Strategy, Style](../manual/01-philosophy.md)**, **[Chapter 2: Causal Testing](../manual/02-causal-testing.md)**, **[Chapter 3: Supply-Chain Defenses](../manual/03-supply-chain.md)**, **[Chapter 4: Compiler Checks and Lints](../manual/04-compiler-checks-and-lints.md)**, and **[Chapter 5: Pre-Registered & Published Pre-Release Audits](../manual/05-preregistered-audits.md)**.*
 
 ### Which project should I look at?
 
@@ -93,7 +93,7 @@ Research prototypes, libraries, and tools under exploration. **We do not commit 
 
 ## How We Build Official Projects
 
-Our engineering standards — stateful types, simplicity and deletion, dedicated cross-family **Simplicity Audits** alongside security audits, Causal Testing, empirical compiler checks, mechanical SHA-pinned landing gates, cross-family AI reviews, zero-dependency supply-chain hardening, formal kernel proofs, and reproducible releases — live in one place: the **Servil Software Factory Manual** ([Chapter 1: Philosophy, Strategy, Style](../manual/01-philosophy.md), [Chapter 2: Causal Testing](../manual/02-causal-testing.md), [Chapter 3: Supply-Chain Defenses](../manual/03-supply-chain.md), [Chapter 4: Compiler Checks and Lints](../manual/04-compiler-checks-and-lints.md)), alongside `BLAKE3-Servil`'s [`QUALITY.md`](https://github.com/servil-software-factory/BLAKE3/blob/main/QUALITY.md), [`CONTRIBUTING.md`](https://github.com/servil-software-factory/BLAKE3/blob/main/CONTRIBUTING.md), and [`docs/quality-manual.md`](https://github.com/servil-software-factory/BLAKE3/blob/main/docs/quality-manual.md).
+Our engineering standards — stateful types, simplicity and deletion, dedicated cross-family **Simplicity Audits** alongside pre-registered and published security audits, Causal Testing, empirical compiler checks, mechanical SHA-pinned landing gates, cross-family AI reviews, zero-dependency supply-chain hardening, formal kernel proofs, and reproducible releases — live in one place: the **Servil Software Factory Manual** ([Chapter 1: Philosophy, Strategy, Style](../manual/01-philosophy.md), [Chapter 2: Causal Testing](../manual/02-causal-testing.md), [Chapter 3: Supply-Chain Defenses](../manual/03-supply-chain.md), [Chapter 4: Compiler Checks and Lints](../manual/04-compiler-checks-and-lints.md), [Chapter 5: Pre-Registered & Published Pre-Release Audits](../manual/05-preregistered-audits.md)), alongside `BLAKE3-Servil`'s [`QUALITY.md`](https://github.com/servil-software-factory/BLAKE3/blob/main/QUALITY.md), [`CONTRIBUTING.md`](https://github.com/servil-software-factory/BLAKE3/blob/main/CONTRIBUTING.md), and [`docs/quality-manual.md`](https://github.com/servil-software-factory/BLAKE3/blob/main/docs/quality-manual.md).
 
 ---
 

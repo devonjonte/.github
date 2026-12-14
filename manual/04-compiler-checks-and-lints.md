@@ -76,4 +76,4 @@ Since linters catch at most a narrow syntactic slice of bugs, we invest engineer
 
 ---
 
-*Related chapters:* [Chapter 1: Philosophy, Strategy, Style](01-philosophy.md) · [Chapter 2: Causal Testing](02-causal-testing.md) · [Chapter 3: Supply-Chain Defenses](03-supply-chain.md) · [Organization Profile & Official Standards](../profile/README.md)
+*Related chapters:* [Chapter 1: Philosophy, Strategy, Style](01-philosophy.md) · [Chapter 2: Causal Testing](02-causal-testing.md) · [Chapter 3: Supply-Chain Defenses](03-supply-chain.md) · [Chapter 5: Pre-Registered & Published Pre-Release Audits](05-preregistered-audits.md) · [Organization Profile & Official Standards](../profile/README.md)
