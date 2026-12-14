@@ -29,7 +29,7 @@ The strongest supply-chain defense is code you never import.
 - **Locked dependency graphs everywhere.** Every repository commits `Cargo.lock` and builds and tests in CI and release scripts with `--locked`, never resolving unpinned versions at build time.
 - **Enforced advisories, licenses, sources, and `cargo-vet` audits.** Every Rust repository runs `tools/dependency_policy.py` in CI, combining:
   - `cargo-deny` (`deny.toml`): blocks known advisories, disallowed licenses, unknown registries, and unpinned Git sources.
-  - `cargo-vet` (`supply-chain/audits.toml` + `config.toml`): requires explicit audits for every third-party crate in the workspace; `counts.py` enforces a non-rising ratchet on `vet_exemptions` so exemptions only fall toward zero over time.
+  - `cargo-vet` (`supply-chain/audits.toml` + `config.toml`): requires explicit audits for every third-party crate in the workspace, driving `exemptions` toward zero over time.
 - **Planted-fault verification of the policy itself.** `tools/dependency_policy.py controls` and `tools/test_dependency_policy.py` inject synthetic violations — unvetted crates, forbidden registries, broken advisories, relaxed lockfiles — and prove that the gate rejects each one.
 
 ---
