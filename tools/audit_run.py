@@ -40,32 +40,49 @@ SCHEMA = "ssf-preregistered-audit-v1"
 DEFAULT_API_URL = "https://openrouter.ai/api/v1/chat/completions"
 DEFAULT_MODELS_URL = "https://openrouter.ai/api/v1/models"
 DEFAULT_MAX_TOKENS = 128_000
+HIGH_CAP_DEFAULT_MAX_TOKENS = 256_000
+DEFAULT_ANTHROPIC_MAX_REASONING = 64_000
 DEFAULT_MIN_OUTPUT_TOKENS = 32_000
 MIN_SAFE_MAX_TOKENS = 65_536
 MIN_REASONING_BUDGET = 16_384
-MAX_RECOMMENDED_PARTITION_BYTES = 180_000
+MAX_RECOMMENDED_PARTITION_BYTES = 120_000
+MAX_RECOVERY_ATTEMPTS = 2
 DEFAULT_TIMEOUT_SECONDS = 900
 
 
 def supports_explicit_reasoning_cap(model_id: str) -> bool:
-    """Empirically verified OpenRouter rule: Anthropic & Google honor `reasoning.max_tokens`
-    to bound reasoning strictly below `max_tokens`; OpenAI ignores `reasoning.max_tokens`
-    and requires `reasoning.effort`."""
-    low = model_id.lower()
-    return low.startswith("anthropic/") or low.startswith("google/")
+    """Empirically verified OpenRouter rule (2026-12-14 live probes):
+    - `anthropic/*` strictly enforces `reasoning.max_tokens` below `max_tokens`.
+    - `google/*` IGNORES `reasoning.max_tokens` (probe: requested 500, spent 1,420)
+      and honors `reasoning.effort` (`low`=778 vs `high`=1,369).
+    - `openai/*` ignores `reasoning.max_tokens` and honors `reasoning.effort`.
+    """
+    return model_id.lower().startswith("anthropic/")
 
 
 def resolve_token_budget(model_cfg: dict, provider_cap: int | None = None) -> dict:
-    """Resolve safe completion & reasoning token budgets so reasoning cannot starve the final report.
+    """Resolve safe completion & reasoning token budgets so reasoning cannot hit `finish=length`.
 
     - Never omits `max_tokens` (avoids OpenRouter's silent 65,536-token default ceiling).
-    - Clamps `max_tokens` to `provider_cap` when provider metadata is available.
-    - For models honoring `reasoning.max_tokens` (`anthropic/*`, `google/*`), automatically reserves
-      at least `min_output_tokens` (default 32,000) for visible answer text above reasoning.
+    - For effort-based high-ceiling providers (such as `google/gemini-4-neon`, whose
+      `max_completion_tokens` is 943,718) without a smaller explicit `max_tokens`, defaults
+      to `256,000` (clamped to `provider_cap`) so deep reasoning bursts finish cleanly.
+    - For `anthropic/*` (which enforces `reasoning.max_tokens`), caps default reasoning at
+      `min(64,000, effective_max - min_output_tokens)` so at least 64,000 tokens remain
+      for visible output at `max_tokens = 128,000`.
     """
     model_id = str(model_cfg["id"])
     allow_small = bool(model_cfg.get("allow_small_budget", False))
-    requested_max = int(model_cfg.get("max_tokens") or DEFAULT_MAX_TOKENS)
+    explicit_max = model_cfg.get("max_tokens")
+    if explicit_max is not None:
+        requested_max = int(explicit_max)
+    elif not supports_explicit_reasoning_cap(model_id) and (
+        (provider_cap is not None and provider_cap >= HIGH_CAP_DEFAULT_MAX_TOKENS)
+        or (provider_cap is None and model_id.lower().startswith("google/"))
+    ):
+        requested_max = HIGH_CAP_DEFAULT_MAX_TOKENS
+    else:
+        requested_max = DEFAULT_MAX_TOKENS
     min_output = int(model_cfg.get("min_output_tokens") or DEFAULT_MIN_OUTPUT_TOKENS)
     effort = str(model_cfg.get("reasoning_effort", "high"))
 
@@ -104,8 +121,9 @@ def resolve_token_budget(model_cfg: dict, provider_cap: int | None = None) -> di
                 f"model {model_id!r} leaves only {cap_room} reasoning tokens (< {MIN_REASONING_BUDGET}); "
                 "raise max_tokens or lower min_output_tokens"
             )
+        default_ceiling = min(cap_room, DEFAULT_ANTHROPIC_MAX_REASONING)
         scale = {"xhigh": 1.0, "high": 1.0, "medium": 0.65, "low": 0.35}[effort]
-        rcap = max(MIN_REASONING_BUDGET if not allow_small else 1024, int(cap_room * scale))
+        rcap = max(MIN_REASONING_BUDGET if not allow_small else 1024, int(default_ceiling * scale))
         rcap = min(rcap, cap_room)
         reasoning_param = {"max_tokens": rcap}
     else:
@@ -119,9 +137,17 @@ def resolve_token_budget(model_cfg: dict, provider_cap: int | None = None) -> di
     }
 
 
-def make_ceiling_recovery_budget(budget: dict) -> dict:
-    """Compute a tighter single-shot fallback budget after `finish_reason == 'length'` or 0-byte output."""
+def make_ceiling_recovery_budget(budget: dict, provider_cap: int | None = None) -> dict:
+    """Compute the next step on the pre-registered recovery ladder after `finish_reason == 'length'`.
+
+    - Expands `max_tokens` up to `min(256,000, provider_cap)` when headroom remains.
+    - Steps down `reasoning.effort` (`xhigh`/`high` -> `medium` -> `low`) for effort-based
+      models (`google/*`, `openai/*`), or halves `reasoning.max_tokens` (`64k` -> `32k` -> `16k`)
+      for `anthropic/*`.
+    """
     max_tok = int(budget["max_tokens"])
+    if provider_cap and provider_cap > max_tok:
+        max_tok = min(provider_cap, max(max_tok * 2, HIGH_CAP_DEFAULT_MAX_TOKENS))
     reasoning = dict(budget["reasoning"])
     if "max_tokens" in reasoning:
         prev_cap = int(reasoning["max_tokens"])
@@ -130,8 +156,9 @@ def make_ceiling_recovery_budget(budget: dict) -> dict:
         reasoning = {"max_tokens": new_cap}
     else:
         prev_eff = str(reasoning.get("effort", "high"))
-        reasoning = {"effort": "medium" if prev_eff in ("high", "xhigh") else "low"}
-    return {**budget, "reasoning": reasoning}
+        next_eff = "medium" if prev_eff in ("high", "xhigh") else "low"
+        reasoning = {"effort": next_eff}
+    return {**budget, "max_tokens": max_tok, "reasoning": reasoning}
 
 
 def fetch_provider_model_caps(api_url: str) -> dict[str, dict]:
@@ -369,7 +396,7 @@ def build_prompts(manifest_path: Path, repo: Path, out_dir: Path) -> dict:
         "",
         "## Disposition Rules (Stated Upfront)",
         "- Every finding is verified at primary source and classified `FIXED`, `REFUTED-AT-SOURCE`, or `ACCEPTED-LIMIT`.",
-        "- Explicit completion budgets (`max_tokens` + reserved output headroom above reasoning) are enforced automatically; if a run still finishes with `finish_reason=length` or 0-byte text, one pre-registered ceiling-recovery fallback runs at halved reasoning budget while archiving and accounting for **both** attempts verbatim in `runs.json` and `REPORT.md`.",
+        "- Explicit completion budgets (`max_tokens` + provider-verified reasoning controls) are enforced automatically (`256,000` + `reasoning.effort` for high-ceiling effort models like `google/*`; `128,000` + `reasoning.max_tokens <= 64,000` for `anthropic/*`; `128,000` + `reasoning.effort` for `openai/*`). If a run still finishes with `finish_reason=length` (or non-filter 0-byte text), a pre-registered 2-step recovery ladder steps reasoning down (`high -> medium -> low` or `64k -> 32k -> 16k`, raising `max_tokens` where provider headroom exists) while archiving and accounting for **all** attempts verbatim in `runs.json` and `REPORT.md`. `content_filter` outcomes are archived verbatim without wasteful identical retries.",
         "- Complete unedited raw reports, wall-clock duration, token counts, and USD cost are published in `REPORT.md` after remediation of any serious issue affecting current users.",
         "",
     ]
@@ -473,84 +500,73 @@ def _run_model_partitions(
     provider_meta: dict[str, dict],
 ) -> list[dict]:
     pmeta = provider_meta.get(m["id"]) or {}
-    base_budget = resolve_token_budget(m, provider_cap=pmeta.get("max_completion_tokens"))
+    provider_cap = pmeta.get("max_completion_tokens")
+    base_budget = resolve_token_budget(m, provider_cap=provider_cap)
     supported_params = pmeta.get("supported_parameters") or None
     model_runs: list[dict] = []
 
     for part in partitions:
         pname = part["name"]
         prompt_text = assembled[pname].decode("utf-8")
-        res = stream_openrouter(api_url, api_key, m, prompt_text, timeout_s=timeout_s, budget=base_budget, supported_params=supported_params)
-        text = res.pop("text")
-        hit_ceiling = res["finish_reason"] == "length" or len(text.strip()) == 0
-        raw_bytes = text.encode("utf-8")
+        cur_budget = base_budget
+        for attempt in range(1, MAX_RECOVERY_ATTEMPTS + 2):
+            res = stream_openrouter(
+                api_url, api_key, m, prompt_text, timeout_s=timeout_s, budget=cur_budget, supported_params=supported_params
+            )
+            text = res.pop("text")
+            raw_bytes = text.encode("utf-8")
+            is_content_filter = res["finish_reason"] == "content_filter"
+            hit_ceiling = res["finish_reason"] == "length" or (len(text.strip()) == 0 and not is_content_filter)
+            has_next = attempt <= MAX_RECOVERY_ATTEMPTS
 
-        if not hit_ceiling:
-            raw_rel = f"raw/{slugify(m['id'])}--{slugify(pname)}.raw.md"
-            (out_dir / raw_rel).write_bytes(raw_bytes)
-            rec = {
+            if not hit_ceiling or not has_next:
+                raw_rel = f"raw/{slugify(m['id'])}--{slugify(pname)}.raw.md"
+                (out_dir / raw_rel).write_bytes(raw_bytes)
+                rec = {
+                    "model": m["id"],
+                    "partition": pname,
+                    "attempt": attempt,
+                    **({"recovery_from_attempt": attempt - 1} if attempt > 1 else {}),
+                    "prompt_sha256": expected_by_name[pname],
+                    "raw_file": raw_rel,
+                    "raw_sha256": sha256_hex(raw_bytes),
+                    "raw_blake3": blake3_hex_optional(raw_bytes),
+                    **res,
+                }
+                model_runs.append(rec)
+                att_note = f" attempt {attempt}" if attempt > 1 else ""
+                print(
+                    f"{m['id']} [{pname}]{att_note}: {rec['elapsed_seconds']}s, finish={rec['finish_reason']}, "
+                    f"prompt={rec['prompt_tokens']} comp={rec['completion_tokens']} "
+                    f"(reasoning={rec['reasoning_tokens']}), ${rec['cost_usd']:.4f} -> {raw_rel}",
+                    flush=True,
+                )
+                break
+
+            # Pre-registered automatic ceiling recovery: archive failed attempt verbatim & step down budget.
+            raw_rel_prev = f"raw/{slugify(m['id'])}--{slugify(pname)}.attempt{attempt}.raw.md"
+            (out_dir / raw_rel_prev).write_bytes(raw_bytes)
+            rec_prev = {
                 "model": m["id"],
                 "partition": pname,
-                "attempt": 1,
+                "attempt": attempt,
+                "ceiling_recovery_triggered": True,
+                **({"recovery_from_attempt": attempt - 1} if attempt > 1 else {}),
                 "prompt_sha256": expected_by_name[pname],
-                "raw_file": raw_rel,
+                "raw_file": raw_rel_prev,
                 "raw_sha256": sha256_hex(raw_bytes),
                 "raw_blake3": blake3_hex_optional(raw_bytes),
                 **res,
             }
-            model_runs.append(rec)
+            model_runs.append(rec_prev)
+            next_budget = make_ceiling_recovery_budget(cur_budget, provider_cap=provider_cap)
             print(
-                f"{m['id']} [{pname}]: {rec['elapsed_seconds']}s, finish={rec['finish_reason']}, "
-                f"prompt={rec['prompt_tokens']} comp={rec['completion_tokens']} "
-                f"(reasoning={rec['reasoning_tokens']}), ${rec['cost_usd']:.4f} -> {raw_rel}",
+                f"WARN {m['id']} [{pname}] attempt {attempt} hit ceiling (finish={rec_prev['finish_reason']}, bytes={len(raw_bytes)}); "
+                f"archived -> {raw_rel_prev}, running pre-registered recovery attempt {attempt + 1} "
+                f"(max_tokens={next_budget['max_tokens']}, reasoning={next_budget['reasoning']})...",
                 flush=True,
             )
-            continue
-
-        # Pre-registered automatic ceiling recovery: archive attempt 1 verbatim & retry once with halved reasoning cap.
-        raw_rel_1 = f"raw/{slugify(m['id'])}--{slugify(pname)}.attempt1.raw.md"
-        (out_dir / raw_rel_1).write_bytes(raw_bytes)
-        rec1 = {
-            "model": m["id"],
-            "partition": pname,
-            "attempt": 1,
-            "ceiling_recovery_triggered": True,
-            "prompt_sha256": expected_by_name[pname],
-            "raw_file": raw_rel_1,
-            "raw_sha256": sha256_hex(raw_bytes),
-            "raw_blake3": blake3_hex_optional(raw_bytes),
-            **res,
-        }
-        model_runs.append(rec1)
-        print(
-            f"WARN {m['id']} [{pname}] attempt 1 hit ceiling (finish={rec1['finish_reason']}, bytes={len(raw_bytes)}); "
-            f"archived -> {raw_rel_1}, running pre-registered recovery attempt 2...",
-            flush=True,
-        )
-
-        rec_budget = make_ceiling_recovery_budget(base_budget)
-        res2 = stream_openrouter(api_url, api_key, m, prompt_text, timeout_s=timeout_s, budget=rec_budget, supported_params=supported_params)
-        raw_bytes_2 = res2.pop("text").encode("utf-8")
-        raw_rel_2 = f"raw/{slugify(m['id'])}--{slugify(pname)}.raw.md"
-        (out_dir / raw_rel_2).write_bytes(raw_bytes_2)
-        rec2 = {
-            "model": m["id"],
-            "partition": pname,
-            "attempt": 2,
-            "recovery_from_attempt": 1,
-            "prompt_sha256": expected_by_name[pname],
-            "raw_file": raw_rel_2,
-            "raw_sha256": sha256_hex(raw_bytes_2),
-            "raw_blake3": blake3_hex_optional(raw_bytes_2),
-            **res2,
-        }
-        model_runs.append(rec2)
-        print(
-            f"{m['id']} [{pname}] attempt 2: {rec2['elapsed_seconds']}s, finish={rec2['finish_reason']}, "
-            f"prompt={rec2['prompt_tokens']} comp={rec2['completion_tokens']} "
-            f"(reasoning={rec2['reasoning_tokens']}), ${rec2['cost_usd']:.4f} -> {raw_rel_2}",
-            flush=True,
-        )
+            cur_budget = next_budget
     return model_runs
 
 
