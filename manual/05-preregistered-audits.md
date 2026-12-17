@@ -2,7 +2,7 @@
 
 Saying "we ran an AI security audit before releasing" proves very little on its own. Without a public record made *before* the models run, a reader cannot tell whether a team cherry-picked one flattering run out of ten, watered down the prompt until it said "PASS", or omitted expensive findings.
 
-Across Servil Software Factory repositories, every pre-release security and correctness audit follows a **three-stage scientific pre-registration and publication protocol** built on plain Git, `git-bolt` BLAKE3 commit identities, and a small deterministic runner ([`tools/audit_run.py`](../tools/audit_run.py)).
+Across Servil Software Factory repositories, every pre-release security and correctness audit follows a **three-stage scientific pre-registration and publication protocol** built on plain Git, `git-bolt` BLAKE3 commit identities, and a small deterministic runner ([`tools/audit_run.py`](../tools/audit_run.py)). For ad-hoc OpenRouter calls (Simplicity Audits, Rule 2 reviews, or fresh-context editing passes), use `python3 tools/audit_run.py ask` rather than hand-rolling API requests so the exact same fail-closed `max_tokens` ceilings, provider-specific reasoning caps, SSE streaming, and 2-step recovery ladder apply automatically.
 
 ---
 

@@ -17,6 +17,11 @@ Subcommands:
          Render `REPORT.md` containing the wall-clock/token/USD disclosure table,
          raw report links, and a finding-disposition ledger skeleton.
 
+  ask    --model MODEL [--three-families] [--effort high] [--prompt-file PATH] [--out-dir DIR]
+         Run ad-hoc OpenRouter reasoning calls (Simplicity Audits, Rule 2 reviews,
+         editing passes) under the exact same fail-closed token-budget and ceiling-
+         recovery guardrails as pre-registered audits.
+
 Uses Python 3 standard library only. Never prints API keys.
 """
 
@@ -48,6 +53,11 @@ MIN_REASONING_BUDGET = 16_384
 MAX_RECOMMENDED_PARTITION_BYTES = 120_000
 MAX_RECOVERY_ATTEMPTS = 2
 DEFAULT_TIMEOUT_SECONDS = 900
+THREE_FAMILIES = [
+    "anthropic/claude-fable-5.2",
+    "google/gemini-4-neon",
+    "openai/gpt-6.3-astra",
+]
 
 
 def supports_explicit_reasoning_cap(model_id: str) -> bool:
@@ -698,6 +708,101 @@ def render_report(manifest_path: Path, out_dir: Path) -> Path:
     return out_path
 
 
+def run_ask(
+    models: list[str],
+    prompt_text: str,
+    *,
+    effort: str = "high",
+    max_tokens: int | None = None,
+    reasoning_max_tokens: int | None = None,
+    allow_small_budget: bool = False,
+    temperature: float | None = None,
+    out_dir: Path | None = None,
+    api_url: str = DEFAULT_API_URL,
+    timeout_s: int = DEFAULT_TIMEOUT_SECONDS,
+) -> list[dict]:
+    """Run one or more ad-hoc OpenRouter calls under the shared token-budget and recovery guardrails."""
+    if not models:
+        raise ValueError("pass at least one --model or --three-families")
+    if len(models) > 1 and out_dir is None:
+        raise ValueError("--out-dir DIR is required when running multiple models")
+
+    # Validate budgets fail-closed BEFORE loading API keys or touching the network.
+    cfgs: dict[str, dict] = {}
+    for m in models:
+        cfg: dict = {
+            "id": m,
+            "reasoning_effort": effort,
+            "allow_small_budget": allow_small_budget,
+        }
+        if max_tokens is not None:
+            cfg["max_tokens"] = max_tokens
+        if reasoning_max_tokens is not None:
+            cfg["reasoning_max_tokens"] = reasoning_max_tokens
+        if temperature is not None:
+            cfg["temperature"] = temperature
+        resolve_token_budget(cfg)
+        cfgs[m] = cfg
+
+    api_key = resolve_openrouter_key()
+    provider_meta = fetch_provider_model_caps(api_url)
+    if out_dir is not None:
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+    def _run_one(model_id: str) -> tuple[str, dict]:
+        cfg = cfgs[model_id]
+        pmeta = provider_meta.get(model_id) or {}
+        provider_cap = pmeta.get("max_completion_tokens")
+        supported_params = pmeta.get("supported_parameters") or None
+        cur_budget = resolve_token_budget(cfg, provider_cap=provider_cap)
+        attempts: list[dict] = []
+        text = ""
+        res: dict = {}
+        for attempt in range(1, MAX_RECOVERY_ATTEMPTS + 2):
+            res = stream_openrouter(
+                api_url, api_key, cfg, prompt_text, timeout_s=timeout_s, budget=cur_budget, supported_params=supported_params
+            )
+            text = res.pop("text")
+            attempts.append({"attempt": attempt, **res, "output_chars": len(text)})
+            is_content_filter = res["finish_reason"] == "content_filter"
+            hit_ceiling = res["finish_reason"] == "length" or (len(text.strip()) == 0 and not is_content_filter)
+            if not hit_ceiling or attempt > MAX_RECOVERY_ATTEMPTS:
+                break
+            cur_budget = make_ceiling_recovery_budget(cur_budget, provider_cap=provider_cap)
+        rec = {
+            "model": model_id,
+            "finish_reason": res.get("finish_reason", "unknown"),
+            "elapsed_seconds": round(sum(a["elapsed_seconds"] for a in attempts), 2),
+            "cost_usd": round(sum(a["cost_usd"] for a in attempts), 6),
+            "output_chars": len(text),
+            "attempts": attempts,
+        }
+        if out_dir is not None:
+            (out_dir / f"{slugify(model_id)}.md").write_text(text, encoding="utf-8")
+            print(
+                f"DONE {model_id}: finish={rec['finish_reason']} {rec['elapsed_seconds']}s "
+                f"out={rec['output_chars']} chars attempts={len(attempts)} cost=${rec['cost_usd']:.4f}",
+                file=sys.stderr,
+                flush=True,
+            )
+        return text, rec
+
+    if len(models) == 1:
+        text, rec = _run_one(models[0])
+        if out_dir is not None:
+            (out_dir / "runs.json").write_text(json.dumps([rec], indent=2) + "\n", encoding="utf-8")
+        else:
+            sys.stdout.write(text)
+        return [rec]
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(models)) as ex:
+        futs = [ex.submit(_run_one, m) for m in models]
+        recs = [f.result()[1] for f in futs]
+    assert out_dir is not None
+    (out_dir / "runs.json").write_text(json.dumps(recs, indent=2) + "\n", encoding="utf-8")
+    return recs
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="SSF Pre-Registered Pre-Release Audit Runner")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -719,6 +824,19 @@ def main(argv: list[str] | None = None) -> int:
     rep.add_argument("--manifest", required=True, type=Path)
     rep.add_argument("--out-dir", required=True, type=Path)
 
+    a = sub.add_parser("ask", help="Run ad-hoc OpenRouter reasoning call(s) with fail-closed token budgets")
+    a.add_argument("--model", action="append", default=[], help="OpenRouter model id (repeatable)")
+    a.add_argument("--three-families", action="store_true", help="Run all three SSF leading-edge model families in parallel")
+    a.add_argument("--effort", default="high", choices=["low", "medium", "high", "xhigh"])
+    a.add_argument("--max-tokens", type=int, default=None)
+    a.add_argument("--reasoning-max-tokens", type=int, default=None)
+    a.add_argument("--allow-small-budget", action="store_true")
+    a.add_argument("--temperature", type=float, default=None)
+    a.add_argument("--prompt-file", type=Path, default=None, help="Read prompt from file (default: stdin)")
+    a.add_argument("--out-dir", type=Path, default=None, help="Write per-model .md + runs.json here (required for >1 model)")
+    a.add_argument("--api-url", default=DEFAULT_API_URL)
+    a.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_SECONDS)
+
     args = ap.parse_args(argv)
     if args.cmd == "build":
         lock = build_prompts(args.manifest, args.repo, args.out_dir)
@@ -728,6 +846,27 @@ def main(argv: list[str] | None = None) -> int:
     elif args.cmd == "report":
         p = render_report(args.manifest, args.out_dir)
         print(f"Wrote {p}")
+    elif args.cmd == "ask":
+        models = list(args.model)
+        if args.three_families:
+            for m in THREE_FAMILIES:
+                if m not in models:
+                    models.append(m)
+        prompt_text = args.prompt_file.read_text(encoding="utf-8") if args.prompt_file else sys.stdin.read()
+        recs = run_ask(
+            models,
+            prompt_text,
+            effort=args.effort,
+            max_tokens=args.max_tokens,
+            reasoning_max_tokens=args.reasoning_max_tokens,
+            allow_small_budget=args.allow_small_budget,
+            temperature=args.temperature,
+            out_dir=args.out_dir,
+            api_url=args.api_url,
+            timeout_s=args.timeout,
+        )
+        ok = all(r["finish_reason"] == "stop" and r["output_chars"] > 0 for r in recs)
+        return 0 if ok else 1
     return 0
 
 

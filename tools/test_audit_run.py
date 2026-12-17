@@ -342,6 +342,71 @@ class AuditRunTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_ask_rejects_low_max_tokens_and_recovers_on_ceiling(self):
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        with self.assertRaisesRegex(ValueError, "max_tokens=16384"):
+            audit_run.run_ask(["anthropic/claude-fable-5.2"], "hello", max_tokens=16384)
+
+        seen_payloads: list[dict] = []
+
+        class MockAsk(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                seen_payloads.append(json.loads(self.rfile.read(length).decode("utf-8")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                if len(seen_payloads) == 1:
+                    chunk = {
+                        "id": "ask-1",
+                        "choices": [{"delta": {"content": ""}, "finish_reason": "length"}],
+                        "usage": {"prompt_tokens": 500, "completion_tokens": 128000, "completion_tokens_details": {"reasoning_tokens": 128000}, "cost": 0.50},
+                    }
+                else:
+                    chunk = {
+                        "id": "ask-2",
+                        "choices": [{"delta": {"content": "Clean ask output"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 500, "completion_tokens": 2000, "completion_tokens_details": {"reasoning_tokens": 1000}, "cost": 0.15},
+                    }
+                self.wfile.write(f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode("utf-8"))
+
+        srv = HTTPServer(("127.0.0.1", 0), MockAsk)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                out_dir = Path(td)
+                orig_key = audit_run.os.environ.get("OPENROUTER_API_KEY")
+                audit_run.os.environ["OPENROUTER_API_KEY"] = "sk-or-v1-test-dummy"
+                try:
+                    recs = audit_run.run_ask(
+                        ["anthropic/claude-fable-5.2"],
+                        "review this",
+                        out_dir=out_dir,
+                        api_url=f"http://127.0.0.1:{port}/v1/chat/completions",
+                        timeout_s=15,
+                    )
+                finally:
+                    if orig_key is None:
+                        audit_run.os.environ.pop("OPENROUTER_API_KEY", None)
+                    else:
+                        audit_run.os.environ["OPENROUTER_API_KEY"] = orig_key
+                self.assertEqual(len(seen_payloads), 2)
+                self.assertEqual(seen_payloads[0]["max_tokens"], 128_000)
+                self.assertEqual(seen_payloads[0]["reasoning"], {"max_tokens": 64_000})
+                self.assertEqual(seen_payloads[1]["reasoning"], {"max_tokens": 32_000})
+                self.assertEqual(recs[0]["finish_reason"], "stop")
+                self.assertEqual((out_dir / "anthropic_claude-fable-5.2.md").read_text(encoding="utf-8"), "Clean ask output")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
