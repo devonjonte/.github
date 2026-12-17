@@ -15,7 +15,9 @@ Checks:
    (`devonjonte.github.io/` or `johnservil.github.io/`).
 5. Any local benchmark SVG embedded in a linked repository's README that stamps
    that repository's own release version matches the repository's latest GitHub
-   Release X.Y.Z (detecting gaps in per-repo Tier 2 release/CI chart checks).
+   Release X.Y.Z, and embeds a traceable source repository/page URL inside the
+   SVG so detached copies can be traced back and reproduced (detecting gaps in
+   per-repo Tier 2 release/CI chart checks).
 
 Exit 1 (with one line per problem) on any mismatch. No credentials needed
 (uses GITHUB_TOKEN when set to avoid anonymous rate limits).
@@ -34,6 +36,10 @@ ORG = "servil-software-factory"
 UA = {"User-Agent": "ssf-status-page-check/2.0"}
 
 DEPRECATED_PAGES_RE = re.compile(r"https?://(?:devonjonte|johnservil)\.github\.io/", re.IGNORECASE)
+TRACEABLE_SOURCE_RE = re.compile(
+    r"(?:github\.com/servil-software-factory/|servil-software-factory\.github\.io/)",
+    re.IGNORECASE,
+)
 README_SVG_RE = re.compile(r"""(?:!\[[^\]]*\]\(|<img[^>]+src=["'])([^)"'\s]+\.svg)\b""", re.IGNORECASE)
 TAG_SEMVER_RE = re.compile(r"^v?(\d+\.\d+\.\d+)(?:[+-].*)?$")
 OWN_CHART_VERSION_RES: dict[str, re.Pattern[str]] = {
@@ -98,11 +104,17 @@ def check_readme_invariants(
                 if not svg_text:
                     continue
                 m = ver_re.search(svg_text)
-                if m and m.group(1) != want_xyz:
-                    problems.append(
-                        f"{repo}: README chart {rel_svg} stamps {m.group(1)} != latest release {want_xyz} "
-                        "(Tier 2 chart freshness guard failed/missing)"
-                    )
+                if m:
+                    if m.group(1) != want_xyz:
+                        problems.append(
+                            f"{repo}: README chart {rel_svg} stamps {m.group(1)} != latest release {want_xyz} "
+                            "(Tier 2 chart freshness guard failed/missing)"
+                        )
+                    if not TRACEABLE_SOURCE_RE.search(svg_text):
+                        problems.append(
+                            f"{repo}: README chart {rel_svg} lacks a traceable servil-software-factory source URL "
+                            "(Tier 2 chart provenance guard failed/missing)"
+                        )
 
     return problems
 
