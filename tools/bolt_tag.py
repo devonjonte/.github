@@ -2,7 +2,8 @@
 """Create and cryptographically verify git-bolt digest-bound Git tags.
 
 Policy (Servil Software Factory Manual, Chapters 1 & 3):
-  Every Git tag across SSF repositories should always, when possible, carry
+  Every Git tag across SSF repositories — both lightweight tags and
+  annotated/signed ("heavyweight") tags — must always, when possible, carry
   the target commit's canonical git-bolt 256-bit BLAKE3 identity:
 
       <prefix>+blake3-<64-hex>
@@ -16,9 +17,10 @@ Subcommands:
   bolt_tag.py format <prefix> [rev]
       Strictly verify <rev> with git-bolt and print <prefix>+blake3-<64-hex>.
 
-  bolt_tag.py create <prefix> [rev] [-m MESSAGE] [--lightweight] [--force-existing-same]
-      Strictly verify <rev>, create annotated (default) or lightweight tag
-      <prefix>+blake3-<64-hex>, re-verify the tag, and print its name.
+  bolt_tag.py create <prefix> [rev] [-m MESSAGE] [--sign | --lightweight]
+      Strictly verify <rev>, create an annotated (default), signed (`-s` / `--sign`),
+      or lightweight (`--lightweight`) digest-bound tag <prefix>+blake3-<64-hex>,
+      re-verify the tag, and print its name.
 
   bolt_tag.py verify <tag>
       Verify <tag> matches ^.+\\+blake3-([0-9a-f]{64})$ AND cryptographically
@@ -123,8 +125,13 @@ def create_tag(
     *,
     message: str | None = None,
     lightweight: bool = False,
+    sign: bool = False,
     bolt_bin: str | None = None,
 ) -> tuple[str, str, str]:
+    if lightweight and sign:
+        raise BoltTagError("--lightweight and --sign cannot be combined (lightweight tags cannot carry signatures)")
+    if lightweight and message is not None:
+        raise BoltTagError("--lightweight and -m/--message cannot be combined (lightweight tags have no message body)")
     tag, commit, bid = format_tag(repo, prefix, rev, bolt_bin=bolt_bin)
     existing = run_cmd(["git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}"], repo)
     if existing.returncode == 0:
@@ -138,7 +145,8 @@ def create_tag(
         mk = run_cmd(["git", "tag", tag, commit], repo)
     else:
         msg = message if message is not None else f"{prefix} (blake3:{bid})"
-        mk = run_cmd(["git", "tag", "-a", tag, commit, "-m", msg], repo)
+        flag = "-s" if sign else "-a"
+        mk = run_cmd(["git", "tag", flag, tag, commit, "-m", msg], repo)
     if mk.returncode != 0:
         err = (mk.stderr or mk.stdout).decode("utf-8", errors="replace").strip()
         raise BoltTagError(f"git tag failed for {tag!r}: {err}")
@@ -194,8 +202,9 @@ def main(argv: list[str] | None = None) -> int:
     p_mk = sub.add_parser("create", help="Verify <rev> and create digest-bound tag <prefix>+blake3-<64-hex>")
     p_mk.add_argument("prefix", help="Tag prefix (e.g. v0.19.0, spec-2026-12)")
     p_mk.add_argument("rev", nargs="?", default="HEAD", help="Target revision (default: HEAD)")
-    p_mk.add_argument("-m", "--message", default=None, help="Annotated tag message")
-    p_mk.add_argument("--lightweight", action="store_true", help="Create lightweight tag instead of annotated")
+    p_mk.add_argument("-m", "--message", default=None, help="Annotated/signed tag message")
+    p_mk.add_argument("-s", "--sign", action="store_true", help="Create a cryptographically signed heavyweight tag (`git tag -s`)")
+    p_mk.add_argument("--lightweight", action="store_true", help="Create a lightweight digest-bound tag instead of heavyweight")
 
     p_ver = sub.add_parser("verify", help="Cryptographically verify a single digest-bound tag")
     p_ver.add_argument("tag", help="Tag name to verify")
@@ -210,7 +219,13 @@ def main(argv: list[str] | None = None) -> int:
             print(tag)
         elif args.cmd == "create":
             tag, _commit, _bid = create_tag(
-                args.repo, args.prefix, args.rev, message=args.message, lightweight=args.lightweight, bolt_bin=args.bolt_bin
+                args.repo,
+                args.prefix,
+                args.rev,
+                message=args.message,
+                lightweight=args.lightweight,
+                sign=args.sign,
+                bolt_bin=args.bolt_bin,
             )
             print(tag)
         elif args.cmd == "verify":

@@ -142,6 +142,29 @@ class TestBoltTag(unittest.TestCase):
             with self.assertRaises(bt.BoltTagError):
                 bt.format_tag(self.repo, bad, self.head, bolt_bin=str(self.stub))
 
+        # 5. Incompatible flag combinations fail closed
+        with self.assertRaisesRegex(bt.BoltTagError, "--lightweight and --sign"):
+            bt.create_tag(self.repo, "v1.0.2", self.head, lightweight=True, sign=True, bolt_bin=str(self.stub))
+        with self.assertRaisesRegex(bt.BoltTagError, "--lightweight and -m/--message"):
+            bt.create_tag(self.repo, "v1.0.2", self.head, lightweight=True, message="nope", bolt_bin=str(self.stub))
+
+    def test_signed_heavyweight_tag_via_ssh_key(self):
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("ssh-keygen not available")
+        key = self.tmp / "id_ed25519"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)], check=True)
+        git(self.repo, "config", "gpg.format", "ssh")
+        git(self.repo, "config", "user.signingkey", str(key))
+        tag, commit, bid = bt.create_tag(
+            self.repo, "signed-rel", "HEAD", sign=True, message="signed release", bolt_bin=str(self.stub)
+        )
+        self.assertEqual(tag, f"signed-rel+blake3-{self.expected_bid}")
+        self.assertEqual(commit, self.head)
+        self.assertEqual(bid, self.expected_bid)
+        self.assertEqual(git(self.repo, "cat-file", "-t", f"refs/tags/{tag}"), "tag")
+        raw = git(self.repo, "cat-file", "tag", f"refs/tags/{tag}")
+        self.assertIn("-----BEGIN SSH SIGNATURE-----", raw)
+
     def test_real_git_bolt_when_installed(self):
         real_bolt = shutil.which("git-bolt")
         if not real_bolt:

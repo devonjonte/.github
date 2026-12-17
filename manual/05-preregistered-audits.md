@@ -67,14 +67,14 @@ Once remediation is complete, commit and publish `audits/<release>/REPORT.md`, `
 ```json
 {
   "schema": "ssf-preregistered-audit-v1",
-  "release": "v2.0.0",
-  "repository": "https://github.com/servil-software-factory/git-bolt",
-  "base_ref": "v1.3.0+blake3-...",
+  "release": "vX.Y.Z",
+  "repository": "https://github.com/servil-software-factory/<repo>",
+  "base_ref": "vPREV+blake3-<64-hex>",
   "candidate_commit": "<40-or-64-hex>",
   "candidate_bolt_id": "<64-hex-blake3>",
   "models": [
-    { "id": "openai/gpt-5.4", "reasoning_effort": "high", "temperature": 0.2 },
-    { "id": "google/gemini-3.1-pro-preview", "reasoning_effort": "high", "temperature": 0.2 }
+    { "id": "<family-a>/<model-id>", "reasoning_effort": "high", "temperature": 0.2 },
+    { "id": "<family-b>/<model-id>", "reasoning_effort": "high", "temperature": 0.2 }
   ],
   "partitions": [
     {
