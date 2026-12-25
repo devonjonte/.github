@@ -317,6 +317,10 @@ def git_bytes(repo: Path, args: list[str]) -> bytes:
 def assemble_partition_prompt(manifest: dict, manifest_dir: Path, repo: Path, part: dict) -> bytes:
     tpl_path = manifest_dir / part["template"]
     template = tpl_path.read_text(encoding="utf-8")
+    if "{{CONTEXT}}" not in template:
+        raise ValueError(
+            f"partition {part['name']!r} template {str(tpl_path)!r} is missing required '{{{{CONTEXT}}}}' placeholder"
+        )
     mode = part["mode"]
     paths = list(part.get("paths") or [])
     if not paths:

@@ -487,5 +487,21 @@ class AuditRunTests(unittest.TestCase):
             srv.server_close()
 
 
+    def test_assemble_partition_prompt_fails_closed_without_context_placeholder(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "bad.txt").write_text("Review {CONTEXT} with wrong single braces", encoding="utf-8")
+            manifest = {
+                "release": "v0.1.0",
+                "repository": "https://example.invalid/repo",
+                "candidate_commit": "0" * 40,
+                "candidate_bolt_id": "b3:" + "0" * 52,
+            }
+            part = {"name": "p1", "template": "bad.txt", "mode": "git-files", "paths": ["README.md"]}
+            with self.assertRaisesRegex(ValueError, "missing required.*CONTEXT"):
+                audit_run.assemble_partition_prompt(manifest, root, root, part)
+
+
 if __name__ == "__main__":
     unittest.main()
