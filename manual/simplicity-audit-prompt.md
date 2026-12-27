@@ -1,6 +1,6 @@
 # Simplicity, Consistency, and Elegance Audit Prompt Template
 
-Canonical prompt template for Servil Software Factory **Simplicity, Consistency, and Elegance Audits** (see [Manual Chapter 1: Simplicity Audits](01-philosophy.md#simplicity-audits-hunt-for-deletions-separately-from-bugs)).
+Canonical prompt template for Servil Software Factory **Simplicity, Consistency, and Elegance Audits** (see [Manual Chapter 1: Simplicity Audits](01-philosophy.md#hold-audits-that-look-only-for-deletions)).
 
 Run with fresh-context reviewers from three different model families (e.g., via [`tools/audit_run.py`](../tools/audit_run.py)) on whole modules or crates rather than narrow diffs.
 
@@ -22,7 +22,7 @@ Servil Software Factory philosophy (Manual Chapter 1):
 - One authoritative source of truth. Collapse duplicates and finish migrations completely — never leave geological strata behind.
 - Make invalid states unwriteable (private fields, checked constructors, unforgeable witnesses, newtypes, explicit state machines).
 - Crash-only resource lifetimes (Candea & Fox, HotOS IX 2003); avoid fragile teardown or recovery ceremony.
-- Think from the perspective of real users — their actual workflows, repositories, behavior, mental models, expectations, mistakes, and needs. Ask whether the design, interfaces, defaults, performance, and behavior feel obvious, consistent, and trustworthy to a real user who never read the implementation.
+- Think from the perspective of real users — their actual workflows, repositories, behavior, mental models, expectations, mistakes, and needs. Ask whether the design, interfaces, defaults, performance, and behavior feel obvious, consistent, and dependable to a real user who never read the implementation.
 
 Everything in this codebase is fair game to question, simplify, collapse, rewrite, or delete — including local caches, on-disk formats, internal architecture, CLI/API surfaces, and assumptions that look settled. Do NOT hold back or defer improvements because they are large, disruptive, time-consuming, risky, or incompatible: the whole point of this audit is to discover important refactorings and re-imaginations *before* the next release so we can act on them now.
 

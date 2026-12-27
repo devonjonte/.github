@@ -1,103 +1,76 @@
-# Servil Software Factory Manual — Chapter 3: Supply-Chain Defenses
+# Supply chain
 
-Software often fails outside the code its authors wrote. A compromised transitive crate, a hijacked GitHub Action tag, a mutated container base image, a forged Git mirror serving a SHA-1 collision, or a release artifact altered between source tree and package registry can bypass every unit test and formal proof in the repository.
+Software often fails outside the code its authors wrote. A crate deep in the dependency tree changes hands. A build script downloads a tool that is no longer the tool it was last week. The tests pass, the proofs hold, and the thing you ship is still wrong.
 
-Servil applies one rule: **remove attack surface first, then cryptographically bind every remaining input and output.**
+We follow one rule: **remove attack surface first, then cryptographically bind every remaining input and output.**
 
-This chapter defines the supply-chain controls enforced across Servil Software Factory repositories.
+## The threats and our answers
 
----
+| What can go wrong | What we do about it |
+|---|---|
+| A dependency is malicious or compromised | Use few or none; lock and vet the rest |
+| A build tool or CI action changes underneath us | Pin each one to an exact commit or digest |
+| Repository history is forged or rewritten | Bind commits and tags to 256-bit BLAKE3 hashes |
+| A published package differs from its source | Rebuild it and compare every byte |
+| A publishing credential leaks | Make it narrow and brief, then revoke it |
+| A safeguard quietly stops working | Break the rule on purpose and see that it objects |
 
-## 1. Threat Model
+## Import less
 
-These controls target six concrete supply-chain failure modes:
+The safest dependency is the one you never added. It has no maintainer to impersonate and no update to read at midnight.
 
-1. **Compromised or typosquatted third-party dependencies** entering a shipped binary or library through direct or transitive crates, build scripts, or proc-macros.
-2. **Mutable CI and build-environment inputs** — floating GitHub Action tags (`@v4`), unpinned Docker images, or unverified tool downloads executing arbitrary code with release credentials.
-3. **Repository and mirror forgery** — SHA-1 collision attacks, history substitution, or silent branch/tag rewinding by a compromised Git host or mirror.
-4. **Source-to-artifact tampering** — a published `.crate` tarball or GitHub Release binary diverging from the audited Git commit (for example, omitting `.cargo_vcs_info.json`, shipping dirty files, or sneaking untracked code into the package).
-5. **Credential persistence and over-scoped publish tokens** — long-lived registry or forge tokens leaking from build hosts or agent environments.
-6. **Silent policy rot** — a security check that no longer catches violations because nobody verified that it still fails when a violation is introduced.
+The BLAKE3-Servil libraries have no third-party runtime or build dependencies. Our command-line tools stay close to that: `b3sum` depends only on `libc`, and `git-bolt` only on our own BLAKE3 core. Often a small piece of code we own and understand can do the work of a large one we would have to watch.
 
----
+Development and testing still call for outside crates, and those we lock and examine. `Cargo.lock` is committed, and builds run with `--locked`, so a new version enters only when somebody brings it in. `cargo-deny` blocks known vulnerabilities, unwanted licenses, and unfamiliar sources. `cargo-vet` asks for a recorded audit of each third-party crate, and we work to shrink its list of exemptions.
 
-## 2. Eliminate Dependencies First, Then Lock and Audit Every Remainder
+Then we test the gate. We hand it an unvetted crate, a forbidden registry, a loosened lockfile, and make sure each is refused. A guard who has never turned anyone away may only be standing there.
 
-The strongest supply-chain defense is code you never import.
+## Pin what remains
 
-- **Zero third-party runtime dependencies by default.** Prefer small, owned, auditable code over external crates. Shipped core libraries (`blake3-servil-core`, `blake3-servil`, `blincs-verify`) carry **zero** third-party runtime dependencies. CLI binaries keep the dependency set small (`b3sum` depends only on `libc`; `git-bolt` depends only on `blake3-servil-core`).
-- **Locked dependency graphs everywhere.** Every repository commits `Cargo.lock` and builds and tests in CI and release scripts with `--locked`, never resolving unpinned versions at build time.
-- **Enforced advisories, licenses, sources, and `cargo-vet` audits.** Rust repositories enforce dependency policy in CI via `tools/dependency_policy.py` (or the shared reusable workflow `.github/workflows/dependency-policy.yml`), combining:
-  - `cargo-deny` (`deny.toml`): blocks known advisories, disallowed licenses, unknown registries, and unpinned Git sources.
-  - `cargo-vet` (`supply-chain/audits.toml` + `config.toml`): requires explicit audits for every third-party crate in the workspace, driving `exemptions` toward zero over time.
-- **Planted-fault verification of the policy itself.** Where `tools/dependency_policy.py` is deployed, `tools/dependency_policy.py controls` and `tools/test_dependency_policy.py` inject synthetic violations — unvetted crates, forbidden registries, broken advisories, relaxed lockfiles — and prove that the gate rejects each one.
+Anything that runs during a build can change what the build produces. That includes the CI actions, the container, the compiler, and every downloaded tool.
 
----
+A tag such as `@v4` is a name, and names can be moved. We pin each GitHub Action to a full commit hash and keep the readable version beside it in a comment. Release containers are pinned by digest. Downloaded tools must match a recorded SHA-256 or BLAKE3 digest before they run.
 
-## 3. Cryptographically Pin Every CI, Container, and Tool Input
+## Know which history you have
 
-Anything that executes during CI or release packaging is part of the build path.
+Most Git repositories still name their commits, trees, and files with SHA-1. Researchers showed a practical SHA-1 collision in 2017: two different files with the same hash. Git now watches for the known attacks, which is sensible. We would rather have a hash that doesn't need watching. A pinned commit is only as good as the hash that names it.
 
-- **Commit-SHA pinned GitHub Actions.** Every `uses:` entry in `.github/workflows/*.yml` is pinned to an immutable 40-hex Git commit SHA, with the human-readable tag only in a trailing comment, never a floating tag or branch.
-- **Hash-pinned toolchains, containers, and external downloads.** Release containers are pinned by image digest (`@sha256:...`), compiler toolchains are recorded in checked-in `tools/*release.toolchain` manifests, and downloaded tools and tarballs are checked against explicit SHA-256 and/or BLAKE3 digests before execution.
-- **Pinned release containers kept off routine per-PR flakiness.** Heavy pinned external-mirror release containers, such as `snapshot.ubuntu.com`, run on release tags, weekly schedules, and manual dispatch rather than blocking every routine PR on third-party mirror uptime.
+[`git-bolt`](https://github.com/servil-software-factory/git-bolt), or [`jj-bolt`](https://github.com/servil-software-factory/jj-bolt) for people who use Jujutsu, adds an independent 256-bit BLAKE3 identity to every commit. It notices when a remote rewrites history, and it lets a release tag carry the hash of the commit it names, so a tag pointing at the wrong commit gives itself away. Our repositories require these hashes on every commit, enforce rebase-safe single-commit PRs before merge ([`require-git-bolt.yml`](../.github/workflows/require-git-bolt.yml)), and verify every push to protected branches afterward ([`verify-branch-bolt.yml`](../.github/workflows/verify-branch-bolt.yml)). The [contributor guide](../guides/git-bolt-contributors.md) covers setup and landing.
 
----
+## Finish the release
 
-## 4. Mandatory 256-Bit BLAKE3 Commit, Tag, and Workflow-Pin Integrity (`git-bolt` & `jj-bolt`)
+A release is not finished when `cargo publish` exits zero. It is finished when the files served to users match a clean rebuild, byte for byte.
 
-Standard Git repositories still use 160-bit SHA-1, guarded only by SHA1DC heuristics, for commit, tree, and GitHub Actions workflow-pin identity. Independent 256-bit BLAKE3 commitments via [`git-bolt`](https://github.com/servil-software-factory/git-bolt) or [`jj-bolt`](https://github.com/servil-software-factory/jj-bolt) are **mandatory for all users (maintainers, agents, and contributors) across all Servil Software Factory repositories**:
+**Build it the same way every time.** Packages come from a clean checkout with fixed tools and normalized timestamps. Each crate records the commit it came from.
 
-- **Zero-mutation local Notebook + workflow pin verification + opt-in per-commit stamping.** Every user installs the latest `git-bolt` release (verified by SHA-256 and BLAKE3) with Git 2.56+ (or `jj-bolt` for Jujutsu). Plain `git bolt enable` runs strictly read-only hooks backed by a 256-way sharded local Notebook without altering commit hashes; repositories pin GitHub Actions workflows in `.bolt/policy` + `.bolt/pins.lock` (`git bolt lock` / `git bolt verify`). For SSF repositories that enforce per-commit `bolt-*` headers on PRs, contributors run **`git bolt enable --stamp-commits`** (globally or `--local` per repo) so every new or rebased commit carries 256-bit BLAKE3 headers (`bolt-links b31`, specified in `git-bolt/SPEC.md` and proved in Lean 4), verified automatically on `git fetch`. Existing plain PR commits are re-stamped via `git rebase --force-rebase <base>`.
-- **Mandatory organization-wide PR enforcement with zero bypasses (`git-bolt-pr-enforcement`).** Active across all SSF repositories (`~ALL` on `~DEFAULT_BRANCH` and `refs/heads/next`, **zero bypass actors** — enforced for org admins and all users alike; excluding only the private `mac-runner` automated job queue while its bridge migrates), enforcing linear history and the SHA-256-verified reusable workflow [`require-git-bolt.yml`](../.github/workflows/require-git-bolt.yml) (`git-bolt check <sha> --strict --no-shallow` on every commit in `base..head`).
-- **Digest-bound Git tags everywhere — both lightweight and annotated/signed heavyweight — when possible (`git-bolt-digest-bound-tags` + cryptographic CI verification).** Every Git tag across all Servil Software Factory repositories — **both lightweight tags and annotated/signed ("heavyweight") tags**, across releases (`vX.Y.Z+b3-<52-crockford>`, with legacy `vX.Y.Z+blake3-<64-hex>` tags remaining verified), specification/paper snapshots, benchmark checkpoints, and audit bases — must always, when possible, embed the target commit's canonical `git-bolt` 256-bit BLAKE3 identity (`<prefix>+b3-<52-crockford>`). Enforcement has two layers:
-  1. **Syntax and immutability at the forge:** organization ruleset `git-bolt-digest-bound-tags` is active on `~ALL` repositories with **zero bypass actors** (enforced for org admins and all users alike), blocking tag deletion, mutation, and any tag (lightweight or heavyweight) lacking a valid digest-bound suffix (`+b3-<52-crockford>` or legacy `+blake3-<64-hex>` during migration).
-  2. **Deterministic creation and cryptographic verification in automation:** tag creation tools (`git bolt tag --digest-name` [signed, `--unsigned` annotated, or `--lightweight`], [`tools/bolt_tag.py`](../tools/bolt_tag.py) [annotated, `--sign`, or `--lightweight`], `tools/gen-ver.py`, `BLAKE3/tools/release_publish.py`) derive the canonical ID directly from `git bolt id <rev>` after `git bolt check --strict --no-shallow`; tag-push and release workflows ([`verify-bolt-tag.yml`](../.github/workflows/verify-bolt-tag.yml), `release-artifacts.yml`) cryptographically verify `git-bolt check <tag>^{commit} --expect <id> --strict --no-shallow` so a syntactically valid tag (lightweight or heavyweight) with a mismatched hash always fails closed.
-  - *When an external system forbids `+` or long tag names:* document the narrow exception explicitly and publish the target commit's canonical `b3:<52-crockford>` `git-bolt` ID alongside the tag. Every public release announcement links the percent-encoded digest-bound tag URL directly.
-- **Rebase-safe, history-preserving landing + post-push monitoring.** GitHub's header-stripping "Create a merge commit" and "Squash and merge" buttons are disabled across SSF repositories (`allow_merge_commit=false`, `allow_squash_merge=false`). Because GitHub's "Rebase and merge" button rewrites committer timestamps and identities, landing a multi-commit or stale-base PR via `Rebase and merge` rewrites parent SHA-1s and breaks `bolt-links` commitments after PR checks pass. Two layers close this gap:
-  1. **Pre-merge gate ([`require-git-bolt.yml`](../.github/workflows/require-git-bolt.yml) + up-to-date ruleset):** standard PRs must contain **exactly 1 non-empty commit** whose parent equals the live base branch tip (leaving both `tree` and `parent` invariant under GitHub's `Rebase and merge`), paired with **"Require branches to be up to date before merging"** (`strict_required_status_checks_policy=true`) in the org ruleset so the base cannot advance between check and merge. Genuine dual-branch `next -> main` release promotions remain supported and land via local fast-forward push (`git push origin <sha>:refs/heads/<base>`) or [`/bolt-merge`](../.github/workflows/bolt-merge.yml).
-  2. **Belt-and-suspenders post-push monitor ([`verify-branch-bolt.yml`](../.github/workflows/verify-branch-bolt.yml)):** reusable `push` workflow for `main`/`next` that immediately runs `git-bolt check HEAD --strict --no-shallow` after every push and flags any `GREEN -> RED` regression on the protected branch.
+**Build it more than once.** Separate x86-64 and AArch64 machines build the crates independently, and their outputs must be identical. A tampered builder would have to fool its neighbor too.
 
----
+**Check before publishing.** Automated checks confirm that the version numbers agree, the tag matches its commit, the digests are correct, and the [pre-release audits](05-preregistered-audits.md) are complete. Any failure stops the release.
 
-## 5. Byte-Reproducible Releases and Post-Publish Verification
+**Keep credentials brief.** We create a narrow publishing token just before the upload and revoke it just after, whether or not the upload succeeded.
 
-A release is not finished when `cargo publish` exits zero. It is finished only when the live artifacts served to users match a clean local rebuild byte for byte.
+**Check again after publishing.** We download the live files and compare them with a clean rebuild. A single differing byte halts the release.
 
-- **Deterministic packaging (`tools/crates-release.sh` & per-repo `tools/*-release.sh` / `release-artifacts.yml`).** Release `.crate` archives and binaries are built from a clean, pinned checkout with fixed toolchain versions, normalized timestamps, and intact `.git` metadata so every `.crate` embeds a verified `.cargo_vcs_info.json` matching `HEAD`.
-- **Cross-architecture build parity.** CI builds the release `.crate` archives independently on x86-64 Linux and AArch64 Linux runners alongside the release host (`release-artifacts.yml`, `tools/release_artifacts.py`). Builders require byte-for-byte identical `.crate` and binary outputs and emit dual `.sha256` and `.b3` sidecar digests for every artifact.
-- **Fail-closed preflight and release verification (`release-artifacts.yml`, `verify-bolt-tag.yml`, `BLAKE3/tools/release-check.py`, `tools/release_publish.py`).** Before pushing a tag or uploading a single byte, release checks verify:
-  1. Clean tree and valid `git bolt check HEAD` matching the canonical digest-bound tag.
-  2. Non-dev release version parity across `Cargo.toml`, `Cargo.lock`, and `CHANGELOG.md`.
-  3. Clean `.cargo_vcs_info.json` inside every `dist/*.crate` matching `HEAD`, never shipping archives packaged from an unversioned copy.
-  4. Valid `.sha256` and `.b3` sidecars for every release artifact, with zero stray or `.png` files in `dist/`.
-  5. Fresh benchmark chart provenance and completed two-family high-reasoning pre-release audits.
-- **Ephemeral publish credentials.** Registry publish tokens are minted with narrow scope and short lifetimes immediately before upload, stored mode `0600` locally only, never printed, and revoked and deleted immediately after publishing completes or fails.
-- **Mandatory post-publish round-trip check.** Immediately after crates.io upload and GitHub Release creation, download or query the live `.crate` archive from crates.io (and assets from GitHub Releases, e.g., `tools/release_artifacts.py TAG --published --rebuilt`) and verify exact SHA-256 and BLAKE3 byte identity against the clean local/CI rebuild. Any mismatch halts release promotion immediately.
+You can make that last comparison yourself. From a checkout of [BLAKE3-Servil](https://github.com/servil-software-factory/BLAKE3):
 
----
+```sh
+python3 tools/release_artifacts.py <TAG> --published --rebuilt
+```
 
-## 6. Private Security Advisory & Responsible-Disclosure Playbook
+A reproducible build lets a stranger check our work without asking us for anything.
 
-When a vulnerability is reported privately via GitHub Security Advisories (`state: triage`):
+## Where these defenses stop
 
-1. **Keep details strictly private until remediation is live.** Never mention the advisory ID, PoC, or exploit details in public issues, PRs, commits, or social posts before a patched release is ready (or without explicit maintainer approval).
-2. **Reproduce at primary source and hunt sibling bugs.** Run the reporter's PoC against the released version to confirm the defect, then audit sibling code paths for the same bug class.
-3. **Fix locally with regression tests, planted faults, and Rule 2 review.** Build the minimal fix on a local private branch, prove the new regression tests fail against the released version and pass with the fix, add planted-fault controls (`tools/controls.py`), and run a 1-round cross-family Rule 2 diff review before proposing the release.
-4. **Ship the patched release first (with maintainer approval).** Merge the fix, push the digest-bound tag, verify reproducible GitHub Release assets and crates.io byte-for-byte checksum parity, and immediately revoke the ephemeral publish token.
-5. **Accept and publish the advisory crediting the reporter.** Transition `triage → draft → published` with accurate `vulnerable_version_range`, `patched_versions`, fix commit/release URL, and explicit reporter credit. Decide explicitly whether to yank the affected crates.io version.
+**Compilers, operating systems, and hardware.** A malicious compiler or processor can subvert any program built or run on it. Our [machine-code proofs](06-formal-verification.md) check assembled kernels directly, which narrows what we ask of the assembler. The surrounding Rust still relies on the compiler.
 
----
+**Registries and code hosts.** Pinned digests and rebuilds detect a substituted file. They help the person who checks, so check.
 
-## 7. Honest Boundaries: What These Defenses Do Not Eliminate
+**Signatures.** Our prebuilt binaries ship with SHA-256 and BLAKE3 digests rather than Authenticode or Apple codesign signatures. Compare the digest with the one published for the release before you run the file.
 
-These controls shrink the relied-upon base. They do not remove every risk:
+**Our own mistakes.** Owning the code means owning its bugs. We look for those with [causal testing](02-causal-testing.md), proofs, and audits.
 
-- **Compiler, linker, OS, and hardware compromises.** A malicious `rustc`, LLVM backend, linker, kernel, or CPU can subvert any binary compiled on it. For hand-written assembly kernels in `BLAKE3-Servil`, Z3 machine-code proofs against the Lean 4 specification narrow reliance on the assembler and code generator, but Rust glue and host tooling still rely on the compiler toolchain.
-- **Compromised upstream registries or forges.** A compromised crates.io or GitHub server could serve altered artifacts to users after publication; `--published --rebuilt` verification and digest-bound tag URLs detect substitution rather than preventing the registry from serving bad bytes to a client that does not check.
-- **Defects in our own owned code.** Eliminating third-party crates removes third-party supply-chain risk, not bugs in our own source. Those are addressed by formal proofs, Causal Testing ([Chapter 2](02-causal-testing.md)), stateful types, and independent cross-family audits ([Chapter 1](01-philosophy.md)).
-- **Human security audits.** Unless a project's `QUALITY.md` explicitly cites an independent human audit, none has been performed.
+## Where to start
 
----
+Go through your dependency list and remove one thing you can do without. Pin your CI actions to commit hashes. Then download your latest release, rebuild it from source, and compare the two. If they differ, you have learned something worth an afternoon.
 
-*Related chapters:* [Chapter 1: Philosophy, Strategy, Style](01-philosophy.md) · [Chapter 2: Causal Testing](02-causal-testing.md) · [Chapter 4: Compiler Checks and Lints](04-compiler-checks-and-lints.md) · [Organization Profile & Official Standards](../profile/README.md) · [BLAKE3-Servil Quality Manual (`docs/quality-manual.md`)](https://github.com/servil-software-factory/BLAKE3/blob/main/docs/quality-manual.md#blake3-servil-supply-chain--wall-clock-evidence)
+*Next: [Chapter 4: Compiler checks and lints](04-compiler-checks-and-lints.md)*

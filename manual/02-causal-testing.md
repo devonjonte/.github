@@ -1,178 +1,108 @@
-# Servil Software Factory Manual — Chapter 2: Causal Testing
+# Causal testing
 
-**Ordinary testing asks:** *"Are the tests green?"*
-**Coverage asks:** *"Did the line execute?"*
-**Blind mutation testing asks:** *"Does a random syntax flip break a test?"*
-**Causal Testing asks:** *"Did **this code change** actually **cause** these tests to go from red to green — and do our tests catch intelligent semantic faults in the new code?"*
+**Ordinary testing asks:** Are the tests green?
 
-In short: **Causal Testing is TDD with mechanical receipts**, combining a fast deterministic red→green commit check (~10 s) with cross-family AI semantic fault planting.
+**Coverage asks:** Did the line run?
 
-This chapter is written for both **AI coding agents** (as an executable procedure to run on every commit) and **human engineers** (as a transferable discipline you can adopt in any repository).
+**Mutation testing asks:** Does a random edit break a test?
 
----
+**Causal testing asks:** Did *this change* turn these tests from red to green, and would they catch a believable mistake in the new code?
 
-## Why We Replaced Blind Automated Mutation Testing
+The last question is the one you care about when you fix a bug. You can answer it in two steps. The first is mechanical and takes seconds. The second takes some imagination.
 
-In `BLAKE3-Servil` we ran diff-scoped `cargo-mutants` with checked-in survivor lists (`known-*.txt` and `timeouts-*.txt` across three architectures) for 79 days (Sep 10 – Nov 28, 2026, 2,016 commits). Here is what the empirical ledger showed:
+## A small example
 
-- **Cost:** **5,225 lines** of custom Python sharding/caching wrappers and 12 survivor-list files (`1,335` lines), **238 commits** spent editing `known-*.txt`, **81 Mac gate failures** caused by list/count mismatches (such as renaming `== 0` to `!= 0` breaking a checked-in `replace == with !=` row), and ~20–30% extra landing cycles.
-- **Important bugs caught** (wrong digests, UB, hangs, crashes, security bugs): **~0.** Every serious bug was caught instead by **cross-family AI reviews/audits** (3 of 4 published GHSAs, 42 Critical/High pre-landing catches), **stateful type refactoring (`#499`, -82.7% audit findings)**, **differential tests on native hardware**, **Shuttle concurrency models**, or **Z3 machine-code proofs**.
+Here is a function, invented for this page, with a bug in it. It reports how many 64-byte blocks an input will fill. An empty input still takes one block.
 
-**The lesson:** Blind automated mutant generation produces too much noise and list-maintenance bureaucracy per real bug or real test gap. Replacing the *blind mutant-generation* half with **intelligence** (TDD + AI semantic fault planting) while keeping the *verification* half **fast, deterministic, and list-free** gives far higher defect yield at a fraction of the cost.
-
----
-
-## The Two Halves of Causal Testing
-
-Causal Testing has two complementary halves — one **deterministic and intelligence-free** (~10 seconds), one **intelligent and adversarial** (~10 minutes, overlapped with CI). Neither requires checked-in survivor lists.
-
-### Half 1 — The Deterministic Red→Green Split Check (Fast Gate, ~10–15 s)
-
-Given a commit (or PR range `BASE..HEAD`), split the diff mechanically into:
-- **`test_diff`**: added/modified test files (`tests/**`), `#[cfg(test)]` hunks inside `src/**`, and doctests (`compile_fail` / doc examples).
-- **`code_diff`**: shipped code changes outside tests.
-
-Then execute the **counterfactual**:
-
-1. Check out a clean detached worktree at `BASE`.
-2. Apply **only `test_diff`** (leaving `BASE`'s production code untouched).
-3. Run **only the tests added or modified in `test_diff`** (e.g., `cargo nextest run -E 'test(...) | ...'` plus modified doctests).
-4. **Verify RED (causal witness):** At least one changed test **must fail** on `BASE + test_diff`. If every changed test already passes on `BASE`, the commit lacks a causal witness — stop and inspect why before landing!
-5. Apply `code_diff` (i.e., `HEAD`) and re-run the **exact same affected tests** (and, in normal CI, the full suite).
-6. **Verify GREEN:** Every previously failing test now **passes** on `HEAD`.
-
-### Half 2 — Cross-Family Semantic Fault Planting (Intelligent Review, Rule 2)
-
-During the single-round cross-family AI landing review (a model from a different family than the author), the reviewer does **not** run blind `+`→`-` flips. Instead, the reviewer:
-1. Reads the diff and the commit's contracts/invariants.
-2. Invents **3–5 realistic, semantic faults** — e.g., dropping a length check, returning a stale fallback, reversing a lock/atomic ordering, bypassing a guard on a corner case, or breaking a boundary condition.
-3. Plants each fault in a scratch copy of `HEAD` on the build host and runs the tests.
-4. Reports any semantic fault that **passes all tests** — either as a blocking defect (if reachable by a real bug) or a concrete missing test case.
-
----
-
-## Honest Commit Classification (No Fake-Test Bureaucracy)
-
-Not every valid commit changes observable behavior on an existing API. Forcing a naive red→green failure on a pure refactor or pure speedup encourages brittle, worthless tests that assert internal implementation details. Classify every commit honestly into one of four modes:
-
-| Commit Type | Expected `BASE + test_diff` Outcome | Causal Proof Required |
-|---|---|---|
-| **`fix` / `behavior`** (bug fix, edge-case fix, stricter panic/fail-stop contract, API retirement `compile_fail`) | Compiles on `BASE`, **fails at runtime (RED)** (or `compile_fail` doctest unexpectedly compiles on `BASE`) → **passes (GREEN)** on `HEAD`. | **Strict Red→Green Split Check REQUIRED.** |
-| **`api`** (brand-new public type, method, or changed signature) | `test_diff` references new symbols, so `BASE + test_diff` **fails to compile**. *(Warning: a compile error is NOT a semantic kill — even a test with zero assertions fails to compile on `BASE`!)* | **Diff line coverage** (every added non-comment code line executes under tests) **+ Rule 2 Semantic Fault Planting** (reviewer plants ≥2 semantic faults inside the new code and verifies tests fail). |
-| **`perf`** (pure optimization: identical outputs, faster execution or fewer calls) | Existing and new output tests stay **GREEN** on `BASE`. | **Arithmetic work/dispatch counter** (e.g., compression/kernel/allocation count test that fails RED on `BASE` and passes GREEN on `HEAD`) **and/or** native A/B timing check (`bench-hashes` / `tare`). |
-| **`refactor` / `docs` / `tools` / `ci`** (deletion, internal cleanup, comments, non-shipped scripts, workflow YAML) | Behavioral tests stay **GREEN** on both `BASE` and `HEAD`, or `BASE + test_diff` is compile-gated when refactoring renames/reshapes tested symbols while `HEAD` passes. | Existing suite stays green; if retiring/hiding an API, include a `compile_fail` doctest (which **is** strictly RED on `BASE` → GREEN on `HEAD`!); changes to verifier/gate code (`tools/verify/`, `tools/gen_*.py`, `tools/*.sh`, gate scripts) still require a runnable test target (pure `.github/workflows/*.yml` edits are exercised directly by GitHub Actions). |
-
-**Rule for agents:** Never write a meaningless or circular test just to turn `BASE` red. If your commit truly is `refactor` or `perf`, declare that honestly — and if it's a `fix` or `behavior` change, **always write the failing witness test first (real TDD), testing through the public API rather than new private `#[cfg(test)]` helpers wherever possible** so `BASE + test_diff` compiles cleanly and delivers a pure semantic `RED → GREEN` witness rather than a compile error. *(Empirical 24-commit back-test on `BLAKE3-Servil`, Nov 28, 2026: median 7.8 s/commit; 9/24 pure `RED → GREEN` witnesses and 9/24 compile-gated on `BASE` — several of which were real bug fixes whose test called a newly added private helper instead of the public API.)*
-
----
-
-## Test-Suite Minimization & Pruning (Making Tests Smaller and Faster)
-
-Causal Testing also helps keep test suites lean and fast (especially under slow emulators like Intel SDE or QEMU):
-
-1. **Per-commit pruning:** When a commit adds several new tests and Causal Testing shows only a subset flip `RED → GREEN` on `BASE` while the rest were already green and add no boundary or fault coverage, drop the redundant additions before landing.
-2. **Periodic suite pruning (`cargo causal --prune`):** Rank the slowest 10% of existing tests by **unique branches covered (`cargo-llvm-cov` per-test matrix) + unique planted faults killed**. Any slow test whose branch coverage is a strict subset of faster tests and that guards zero unique boundaries or fault classes (e.g., brute-force loops duplicating targeted boundary tests) is a candidate to shrink or delete.
-3. **The guardrail:** Never delete an *old* regression test merely because it stays green on *today's* commit — a regression test for a past bug is *supposed* to stay green forever; its counterfactual is the historical bug or planted fault it guards, not today's diff.
-
----
-
-## Five Harvested Blind-Spot Rules (Lessons From 79 Days of Mutation Testing)
-
-Although we retired blind automated mutation testing, the experiment revealed **five recurring blind spots** where AI and human engineers write green tests that silently fail to test what they think they tested. Check every new test — and plant faults against every one of these during Rule 2 review:
-
-1. **Test exact boundaries, not just middle values.**
-   Always probe `0`, `1`, `threshold - 1`, `threshold`, `threshold + 1`, and maximum/overflow bounds (`u64::MAX`, buffer capacity). A single `<` vs `<=` bug hides cleanly behind middle-of-the-range inputs.
-2. **Use an independent oracle — never test a predicate against itself.**
-   Never write `assert_eq!(wrapper_a(), wrapper_b())` when both call the same helper under test. (Real catch: testing `turn.is_sme2() == Platform::detect().is_sme2()` passed even when `Platform::is_sme2()` was forced to return `false`!) Compare against an independent reference implementation, a raw enum match, or hard-coded known answers.
-3. **Test negative and fail-stop paths, not just happy-path outputs.**
-   Every `assert!`, bounds check, poison check, or length check in release code needs a test that passes invalid input and proves it panics or aborts (and does not partially corrupt state or write output before failing).
-4. **Pair every API retirement with `compile_fail` + a positive control.**
-   When making an item private or removing a bridge, add `compile_fail` doctests naming the retired paths **beside** a compiling `no_run` positive control (so a broken import path cannot make `compile_fail` pass vacuously).
-5. **Use arithmetic work/dispatch counters when two paths return identical outputs.**
-   When an optimization, routing flag, or SIMD/accelerator path computes the exact same mathematical result as its fallback, output-equality tests cannot detect a broken selector. Count kernel entries, fallback hits, allocations, or group dispatches (`#[cfg(test)]` counters) so the test proves *which* path ran without relying on a flaky wall-clock timer.
-
----
-
-## Agent Playbook: Running Causal Testing Step by Step
-
-When authoring a commit as an AI agent:
-
-1. **Before writing the fix (TDD):** Write the smallest test that reproduces the bug, enforces the new contract, or verifies the API retirement (`compile_fail`). Run it on `BASE` and watch it fail (**RED**).
-2. **Check the 5 blind-spot rules:** Verify boundaries, independent oracle, negative/fail-stop path, positive control, and dispatch/work counters where relevant.
-3. **Implement the minimal fix** (Chapter 1: simplify/delete first, unwriteable invalid states).
-4. **Run the deterministic causal check** ([`cargo-causal`](https://github.com/servil-software-factory/cargo-causal) `--base origin/next`):
-   - Confirm the changed tests fail on `origin/next` (for `fix`/`behavior`) and flip green on `HEAD`.
-   - Confirm full fast suites pass cleanly (`nextest`, `clippy`, `fmt`, doctests).
-5. **Run 1-round cross-family Rule 2 review** (`review-landing`): the reviewer plants 3–5 semantic faults and checks whether the tests kill them. Hold landing **only** for wrong result, UB/memory unsafety, crash/panic, hang/deadlock, or a real slowdown (>2%).
-6. **Gate heavy native timing behind fast gates + Rule 2:** Queue dedicated-hardware A/B timing (`cells`) only after fast correctness gates and Rule 2 review pass.
-
----
-
-## What Causal Testing Does *Not* Replace (1-in-10,000 Killer-Bug Shields)
-
-Causal Testing replaces *blind automated mutation testing* — it does **not** replace our low-daily-cost shields against rare catastrophic bugs:
-
-- **Machine-code formal proofs (`tools/verify/`, Z3)** when assembly/crypto kernels change (catches 1-in-2^32 counter/rotation/OOB bugs no test will stumble onto; 0 daily cost on normal Rust work).
-- **Concurrency schedule model checking (`Shuttle` + handcrafted planted-fault controls)** for lock-free pools and pipelines (catches 1-in-100,000 interleaving UAFs/deadlocks in seconds).
-- **Guard-page allocators and release-mode fail-stop invariants** (`assert!`, `unsafe_reasons.py`).
-- **Supply-chain hardening** (zero runtime dependencies, `cargo-deny`/`cargo-vet`, hash-pinned CI, reproducible releases).
-- **Minimal outside-the-box startup self-test** (one tiny chained pass per active hardware ISA execution unit + CPUID silent-misexecution guards, ~30–60 µs).
-
----
-
-## Reusable Tool: [`cargo-causal`](https://github.com/servil-software-factory/cargo-causal)
-
-To let any Rust project (and any human or AI coding agent) adopt Causal Testing without writing repo-specific scripts, we maintain the standalone zero-dependency Rust Cargo subcommand **[`servil-software-factory/cargo-causal`](https://github.com/servil-software-factory/cargo-causal)** (`#![forbid(unsafe_code)]`, Rust edition 2024, Experimental pre-1.0).
-
-### Core CLI Interface
-
-```sh
-# Default: inspect origin/main..HEAD (or --base SHA), split test vs code hunks,
-# verify RED on BASE + test_diff and GREEN on HEAD using only affected tests.
-cargo causal --base origin/next
-
-# Explicit commit classification (or auto-inferred from git trailer `Causal-Mode:`,
-# falling back to `CARGO_CAUSAL_PR_BODY` only when no commit in range has a trailer;
-# aliases: bug/behavior -> fix, feature -> api, docs/tools/ci -> refactor):
-cargo causal --mode fix       # strict RED (runtime failure or compile_fail) -> GREEN
-cargo causal --mode api       # new public API: allows compile error on BASE -> GREEN on HEAD
-cargo causal --mode perf      # allows no test diff, or verifies tests stay green
-cargo causal --mode refactor  # allows no test diff, compile-gated symbol reshape -> GREEN, or compile_fail witness
-
-# CI & runner options:
-cargo causal --json                # machine-readable JSON verdict for CI / landing gates
-cargo causal --github-step-summary # append Markdown summary table to $GITHUB_STEP_SUMMARY
-cargo causal --summary-file PATH   # append Markdown summary table to PATH
-cargo causal --runner nextest      # auto-detects cargo-nextest, falls back to cargo test
-cargo causal --locked              # pass --locked to cargo test / cargo nextest
+```rust
+pub fn blocks_needed(len: usize) -> usize {
+    len / 64 + 1
+}
 ```
 
-### Architecture (Small, Zero-Dependency Modules)
+It is right for 0 bytes, for 63, and for 65. At exactly 64 it answers 2, and the answer should be 1. A test that tried 10 and 100 would pass for years.
 
-1. **`git_split` (Rust-Aware Diff Splitter):**
-   - Runs `git diff -U1 BASE..HEAD` and parses context-anchored unified diff hunks (applied with normal `git apply`).
-   - Classifies each hunk as **test** vs **code** (classifying `-` lines against `BASE` and `+` lines against `HEAD`):
-     - Whole test files: `tests/**`, `benches/**`, `**/tests/**`.
-     - Inside `src/**`: uses a comment/string/raw-string-aware Rust brace tracker to identify items annotated with `#[cfg(test)]`, `#[test]`, `#[cfg_attr(..., test)]`, and `///` / `//!` doc-comment code fences (`compile_fail` and doc examples).
-   - Emits `test.patch`, extracts exact `#[test]` function names (ignoring non-test helper `fn` items inside `#[cfg(test)]` modules), and groups affected tests/doctests by nearest enclosing `Cargo.toml` so both Cargo workspaces and multi-manifest repos work cleanly.
-2. **`worktree` (Zero-Dirt Isolated Scratch Execution):**
-   - Creates a temporary detached `git worktree` at `BASE`, isolates `base` and `head` Cargo target directories under `target/causal` to prevent stale test-binary collisions, applies `test.patch` via `git apply`, and cleans up via RAII `Drop`.
-3. **`selector` (Fast Targeted Test Runner):**
-   - Runs only the changed/added tests using exact leaf matching (`test(/(^|::)name$/)` with `cargo nextest`, or `--list` + `--exact` with `cargo test`, plus `--doc` when doc fences changed), with Unix process-group timeout reaping.
-   - Strictly separates `RUNTIME_FAIL`, `PASSED`, `COMPILE_ERROR`, `NO_TESTS_MATCHED`, `INFRA_ERROR`, and `TIMEOUT` so 0-test runner errors can never masquerade as a semantic RED witness.
-4. **`verdict` (Human + Agent + CI Reporter + Self-Test Controls):**
-   - Outputs human, `--json`, and Markdown (`--github-step-summary` / `--summary-file`) verdicts, backed by 19 end-to-end self-test scenarios (including Python unittest causal checks, verifier/gate guards, `CARGO_CAUSAL_PR_BODY` fallback, and refactor symbol-reshape handling) and 7 planted-fault controls (`tools/controls.py`).
+So we write a test that stands on the boundary and looks both ways:
 
-### Milestones for `cargo-causal`
+```rust
+#[test]
+fn full_block_needs_no_second() {
+    assert_eq!(blocks_needed(0), 1);
+    assert_eq!(blocks_needed(63), 1);
+    assert_eq!(blocks_needed(64), 1);
+    assert_eq!(blocks_needed(65), 2);
+}
+```
 
-1. **M0 (Done):** Validated `tools/causal_check.py` on `BLAKE3-Servil`, retired `tools/mutants/` (`-5,225` lines), and shipped `0.12.0`.
-2. **M1 & M2 (Done):** Built and shipped zero-dependency Rust [`servil-software-factory/cargo-causal`](https://github.com/servil-software-factory/cargo-causal) with multi-manifest sub-crate grouping, `-U1` context anchoring, exact `#[test]` extraction, `nextest`/`cargo test`/Python `unittest` support, `--coverage`/`--lcov-file`, `--json` / `--github-step-summary`, reproducible `.crate` packaging, 19 E2E self-tests, and 7 planted-fault controls.
-3. **M3 (Done across active repos):** Migrated `BLAKE3`, `git-bolt`, `bolt-bridge`, `jj-bolt`, and `blincs` off duplicated Python prototypes onto `cargo-causal` (with `CARGO_CAUSAL_PR_BODY` fallback and refactor `COMPILE_ERROR` support); optional `--prune` and `0.1.0` tagging remain queued for release approval.
+The test catches the wrong answer at 64. Now we repair the function:
 
----
+```rust
+pub fn blocks_needed(len: usize) -> usize {
+    len.div_ceil(64).max(1)
+}
+```
 
-*Related chapters:* [Chapter 1: Philosophy, Strategy, Style](01-philosophy.md) · [Values, tiers, and Official standards](../profile/README.md) · [BLAKE3 Quality Manual](https://github.com/servil-software-factory/BLAKE3/blob/next/docs/quality-manual.md)
+The test passes. We commit both, and ask for the evidence.
 
----
+## Step one: red, then green
 
-*Next chapter:* [Chapter 3: Supply-Chain Defenses (`03-supply-chain.md`)](03-supply-chain.md)
+```sh
+cargo causal --base origin/main --mode fix
+```
+
+[`cargo-causal`](https://github.com/servil-software-factory/cargo-causal) separates your change into tests and code. It checks out the old code in a scratch directory, adds only the new tests, and runs them. At least one must catch the bug and turn red. Then it runs the same tests on the finished change, where all of them must pass.
+
+For our example, the new test meets the old function, gets 2 where it wanted 1, and turns red. It meets the new function and passes. The test noticed the bug, and the change fixed it.
+
+If the new tests pass on the old code, stop and find out why. Either the bug is somewhere else or the test is looking the other way.
+
+You can do all this by hand in any language with `git worktree` and a little patience. The tool, still experimental, does it for Rust with no dependencies of its own.
+
+## Step two: plant a believable bug
+
+A test can catch yesterday's mistake and miss tomorrow's. So before a change lands, it gets a cross-family landing review: an AI model from a different family than the author reads the change, invents three to five realistic faults, plants each in a scratch copy, and runs the tests.
+
+In our example the reviewer might drop `.max(1)`, a tidy-looking edit that makes an empty input need no blocks at all. The first line of the test catches it. Had we left that line out, the fault would have survived, and we would have known exactly which test to add.
+
+Good faults are the ones a tired programmer might commit: a missing length check, a stale value returned in place of an error, two operations in the wrong order.
+
+## Ask each change for the right evidence
+
+A refactoring that turns a test red has changed something it promised to leave alone. Different work calls for different evidence.
+
+| Change | On the old code | What shows it worked |
+|---|---|---|
+| Bug fix or new behavior | A new test catches the bug (red) | The same test passes (green) |
+| New API | The new tests don't compile | Every new line runs, and planted bugs are caught |
+| Speedup | Output tests pass | A work count falls, or a native timing improves |
+| Refactoring | Tests pass | The same tests still pass |
+
+The second row holds a trap. A test that fails to compile has told you nothing about behavior, since an empty test would fail the same way. New APIs need planted bugs for that reason.
+
+We tried the check on 24 commits from BLAKE3-Servil. The median run took 7.8 seconds. Nine commits gave a clean red-to-green result, and another nine did not compile against the old code. Several of those nine were real fixes whose tests called a newly added private helper. Test through the public interface when you can, and the old code will be able to answer.
+
+## Five ways a green test can fool you
+
+**It stays away from the edges.** Try zero, one, the threshold, the values on either side of it, and the maximum. The difference between `<` and `<=` is invisible from the middle of the range.
+
+**It asks the code to grade itself.** We once had a test asserting that `turn.is_sme2()` equaled `Platform::detect().is_sme2()`. It passed even when we forced `Platform::is_sme2()` to return `false`, because both sides asked the same broken function. Compare with a known answer or a separate implementation.
+
+**It tries only good input.** If the code promises to panic on a short buffer, hand it one. Check that it stopped before writing anything.
+
+**It fails for the wrong reason.** A `compile_fail` test for a retired function will also pass if you misspell the import. Put a similar example beside it that must compile.
+
+**It can't tell which path ran.** When a fast path and its fallback give the same answer, a broken selector goes unnoticed. Count the kernel calls or allocations, and check the count.
+
+## Keep the suite lean
+
+A slow suite is one people avoid running. If several new tests cover the same ground, keep the clearest. Shrink old tests that repeat faster ones.
+
+Keep regression tests for old bugs even though they are green every day. Being green is their job. To see whether one still works, bring back the bug it guards against.
+
+## Where it fits
+
+Use causal testing alongside [proofs](06-formal-verification.md), [schedule checking](https://github.com/awslabs/shuttle), and guard pages, which catch the rare bugs that tests seldom meet. It replaced automated mutation testing in our shop, and the [decision log](../guides/decisions.md) has the numbers.
+
+To begin, take the next bug you fix. Write the test first, and run it before you touch the code.
+
+*Next: [Chapter 3: Supply chain](03-supply-chain.md)*
