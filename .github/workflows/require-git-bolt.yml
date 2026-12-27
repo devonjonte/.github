@@ -36,61 +36,127 @@ jobs:
           "$RUNNER_TEMP/bin/git-bolt" --version
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
-      - name: Verify every commit in PR carries valid git-bolt BLAKE3 commitments
+      - name: Verify PR is rebase-safe and carries valid git-bolt BLAKE3 commitments
         shell: bash
         run: |
+          # BEGIN REQUIRE_GIT_BOLT_SH
           set -euo pipefail
-          # Ensure both PR base and head commit objects are reachable even if merge ref wasn't checked out.
-          if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
-            git fetch --quiet origin "$PR_BASE_SHA"
-          fi
-          if ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
-            git fetch --quiet origin "refs/pull/${PR_NUMBER}/head"
+          # Ensure PR base, PR head, and live base branch ref are reachable even if merge ref wasn't checked out.
+          if [ "${REQUIRE_GIT_BOLT_OFFLINE:-0}" != "1" ]; then
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --quiet origin "$PR_BASE_SHA"
+            fi
+            if ! git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              git fetch --quiet origin "refs/pull/${PR_NUMBER}/head"
+            fi
+            git fetch --quiet origin "+refs/heads/${PR_BASE_REF}:refs/remotes/origin/${PR_BASE_REF}"
           fi
 
-          # When promoting a protected `next` branch into `main` (e.g. a release
-          # merge bringing pre-git-bolt-6.1.0 commits already landed on `origin/next`),
-          # verify `origin/next`'s tip strictly under git-bolt 6.1.0 first, then
-          # verify every commit not already on `origin/next` plus PR_HEAD_SHA itself.
-          # Any commit not already on protected `origin/next` is still checked individually.
+          live_base=$(git rev-parse --verify "refs/remotes/origin/${PR_BASE_REF}^{commit}")
+
+          # Detect genuine dual-branch `next -> main` release promotions (where PR_HEAD_SHA
+          # either is on `origin/next` or descends from `origin/next`). Those promotions land
+          # via fast-forward push rather than GitHub's commit-rewriting Rebase and merge.
+          is_next_promotion=0
           if [ "$PR_BASE_REF" = "main" ] && git rev-parse --verify --quiet refs/remotes/origin/next >/dev/null; then
+            if git merge-base --is-ancestor refs/remotes/origin/next "$PR_HEAD_SHA" 2>/dev/null || \
+               git merge-base --is-ancestor "$PR_HEAD_SHA" refs/remotes/origin/next 2>/dev/null; then
+              is_next_promotion=1
+            fi
+          fi
+
+          if [ "$is_next_promotion" -eq 1 ]; then
             echo "=== Dual-branch promotion to main detected: verifying protected origin/next tip ==="
             git-bolt check refs/remotes/origin/next --strict --no-shallow
             commits=$(git rev-list --reverse "${PR_BASE_SHA}..${PR_HEAD_SHA}" --not refs/remotes/origin/next)
-          else
-            commits=$(git rev-list --reverse "${PR_BASE_SHA}..${PR_HEAD_SHA}")
+            # Always verify PR_HEAD_SHA itself even if all commits are already on origin/next (e.g. FF promotion).
+            if ! printf '%s\n' "$commits" | grep -qx "$PR_HEAD_SHA"; then
+              commits=$(printf '%s\n%s\n' "$commits" "$PR_HEAD_SHA" | sed '/^$/d')
+            fi
+            if [ -z "$commits" ]; then
+              echo "::error::No commits found in range ${PR_BASE_SHA}..${PR_HEAD_SHA}"
+              exit 1
+            fi
+            failed=0
+            count=0
+            for sha in $commits; do
+              count=$((count + 1))
+              echo "=== Checking promotion commit $count: $sha ==="
+              if ! git-bolt check "$sha" --strict --no-shallow; then
+                echo "::error::Commit $sha failed strict git-bolt verification."
+                failed=$((failed + 1))
+              fi
+            done
+            if [ "$failed" -ne 0 ]; then
+              echo "::error::FAILED: $failed of $count promotion commit(s) lack valid git-bolt BLAKE3 commitments."
+              exit 1
+            fi
+            echo "PASS: dual-branch next->main promotion verified ($count commit(s); land via fast-forward push, not GitHub Rebase and merge)."
+            exit 0
           fi
 
-          # Always verify PR_HEAD_SHA itself even if all commits are already on origin/next (e.g. FF promotion).
-          if ! printf '%s\n' "$commits" | grep -qx "$PR_HEAD_SHA"; then
-            commits=$(printf '%s\n%s\n' "$commits" "$PR_HEAD_SHA" | sed '/^$/d')
-          fi
-
+          # Standard PR path (Option A): enforce rebase-safety so GitHub's "Rebase and merge"
+          # button can NEVER turn git-bolt from green on the PR to red on the base branch.
+          #
+          # GitHub's Rebase and merge rewrites committer identity/timestamps on every commit:
+          #   - If a PR has >1 commit, rewriting commit 1 changes its SHA-1 and breaks commit 2+'s
+          #     `bolt-links p=<parent-sha1>` header on the protected branch.
+          #   - If a 1-commit PR's parent != live base tip, replaying it onto a different parent
+          #     SHA-1 breaks its `bolt-links p=<parent-sha1>` header.
+          #   - If a 1-commit PR has an empty diff (`tree == parent_tree`), GitHub silently drops it.
+          # When all three hold AND `strict_required_status_checks_policy` prevents base drift
+          # before merge, both `tree` and `parent` are invariant under Rebase and merge, so the
+          # `bolt-links` commitment stays strictly valid after landing.
+          commits=$(git rev-list --reverse "${live_base}..${PR_HEAD_SHA}")
           if [ -z "$commits" ]; then
-            echo "::error::No commits found in range ${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            echo "::error::No commits found in range ${live_base}..${PR_HEAD_SHA}"
             exit 1
           fi
 
-          failed=0
-          count=0
-          for sha in $commits; do
-            count=$((count + 1))
-            echo "=== Checking commit $count: $sha ==="
-            if ! git-bolt check "$sha" --strict --no-shallow; then
-              echo "::error::Commit $sha failed strict git-bolt verification."
-              failed=$((failed + 1))
-            fi
-          done
+          commit_count=$(printf '%s\n' "$commits" | wc -l | tr -d '[:space:]')
+          if [ "$commit_count" -ne 1 ]; then
+            echo "::error::PR has $commit_count commits in ${PR_BASE_REF}..HEAD; GitHub 'Rebase and merge' rewrites commit 1's SHA-1 and invalidates child bolt-links parent commitments."
+            echo "Remediation (squash to 1 git-bolt-stamped commit on top of origin/${PR_BASE_REF}):"
+            echo "  git fetch origin ${PR_BASE_REF}"
+            echo "  git reset --soft origin/${PR_BASE_REF}"
+            echo "  git commit"
+            echo "  git push --force-with-lease"
+            exit 1
+          fi
 
-          if [ "$failed" -ne 0 ]; then
+          read -r -a parent_line <<< "$(git rev-list --parents -n 1 "$PR_HEAD_SHA")"
+          if [ "${#parent_line[@]}" -ne 2 ]; then
+            echo "::error::Commit $PR_HEAD_SHA must have exactly 1 parent (found $(( ${#parent_line[@]} - 1 ))); merge/root commits are not allowed."
+            exit 1
+          fi
+          parent_sha="${parent_line[1]}"
+          if [ "$parent_sha" != "$live_base" ]; then
+            echo "::error::PR commit $PR_HEAD_SHA is based on stale parent $parent_sha instead of live origin/${PR_BASE_REF} ($live_base). GitHub 'Rebase and merge' would replay it onto a different parent SHA-1 and invalidate its bolt-links header."
+            echo "Remediation:"
+            echo "  git fetch origin ${PR_BASE_REF}"
+            echo "  git rebase --force-rebase origin/${PR_BASE_REF}"
+            echo "  git push --force-with-lease"
+            exit 1
+          fi
+
+          head_tree=$(git rev-parse "${PR_HEAD_SHA}^{tree}")
+          parent_tree=$(git rev-parse "${parent_sha}^{tree}")
+          if [ "$head_tree" = "$parent_tree" ]; then
+            echo "::error::PR commit $PR_HEAD_SHA has an empty tree diff against $parent_sha; GitHub 'Rebase and merge' silently drops empty commits."
+            exit 1
+          fi
+
+          echo "=== Checking single up-to-date commit: $PR_HEAD_SHA (parent $parent_sha == live origin/${PR_BASE_REF}) ==="
+          if ! git-bolt check "$PR_HEAD_SHA" --strict --no-shallow; then
+            echo "::error::Commit $PR_HEAD_SHA failed strict git-bolt verification."
             echo ""
-            echo "FAILED: $failed of $count commit(s) lack valid git-bolt BLAKE3 commitments."
             echo "Remediation:"
             echo "  1. Install git-bolt 6.1.0+ (https://github.com/servil-software-factory/git-bolt) with Git 2.56+"
             echo "  2. Run: git bolt enable --local --stamp-commits"
-            echo "  3. Re-stamp your PR commits: git rebase --force-rebase $PR_BASE_SHA"
+            echo "  3. Re-stamp your PR commit: git rebase --force-rebase origin/${PR_BASE_REF}"
             echo "  4. Force-push your PR branch."
             exit 1
           fi
 
-          echo "PASS: all $count commit(s) in ${PR_BASE_SHA}..${PR_HEAD_SHA} passed strict git-bolt verification."
+          echo "PASS: single up-to-date non-empty commit $PR_HEAD_SHA passed strict git-bolt verification (rebase-safe on ${PR_BASE_REF})."
+          # END REQUIRE_GIT_BOLT_SH
