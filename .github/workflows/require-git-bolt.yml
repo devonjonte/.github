@@ -15,6 +15,7 @@ jobs:
     env:
       GIT_BOLT_RELEASE_URL: https://github.com/servil-software-factory/git-bolt/releases/download/v6.1.0%2Bb3-3enznhvxfgcv3zge9jq2406sm8p9wrs0bkar4pyzad6hxxywatzh/git-bolt-x86_64-unknown-linux-gnu
       GIT_BOLT_SHA256: 9d23db9fa44307c7872ca63eb99cf4873fecf4bddf5119a3a8c44a4c64f8e6c3
+      PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
       PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
       PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -47,7 +48,24 @@ jobs:
             git fetch --quiet origin "refs/pull/${PR_NUMBER}/head"
           fi
 
-          commits=$(git rev-list --reverse "${PR_BASE_SHA}..${PR_HEAD_SHA}")
+          # When promoting a protected `next` branch into `main` (e.g. a release
+          # merge bringing pre-git-bolt-6.1.0 commits already landed on `origin/next`),
+          # verify `origin/next`'s tip strictly under git-bolt 6.1.0 first, then
+          # verify every commit not already on `origin/next` plus PR_HEAD_SHA itself.
+          # Any commit not already on protected `origin/next` is still checked individually.
+          if [ "$PR_BASE_REF" = "main" ] && git rev-parse --verify --quiet refs/remotes/origin/next >/dev/null; then
+            echo "=== Dual-branch promotion to main detected: verifying protected origin/next tip ==="
+            git-bolt check refs/remotes/origin/next --strict --no-shallow
+            commits=$(git rev-list --reverse "${PR_BASE_SHA}..${PR_HEAD_SHA}" --not refs/remotes/origin/next)
+          else
+            commits=$(git rev-list --reverse "${PR_BASE_SHA}..${PR_HEAD_SHA}")
+          fi
+
+          # Always verify PR_HEAD_SHA itself even if all commits are already on origin/next (e.g. FF promotion).
+          if ! printf '%s\n' "$commits" | grep -qx "$PR_HEAD_SHA"; then
+            commits=$(printf '%s\n%s\n' "$commits" "$PR_HEAD_SHA" | sed '/^$/d')
+          fi
+
           if [ -z "$commits" ]; then
             echo "::error::No commits found in range ${PR_BASE_SHA}..${PR_HEAD_SHA}"
             exit 1
